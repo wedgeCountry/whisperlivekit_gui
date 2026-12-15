@@ -13,6 +13,7 @@ from transcribe_app.config import (
     LANGUAGE_OPTS,
 )
 from transcribe_app.i18n import UI_LANGUAGES
+from transcribe_app.speak_connection import SpeakConnection, normalize_host
 
 _log = logging.getLogger(__name__)
 
@@ -30,7 +31,8 @@ class Settings:
     compute_device:     str            = "cuda" if GPU else "cpu"  # "cuda" or "cpu"
     asr_postprocess:    bool           = False  # re-transcribe recording after session ends
     cleanup_recordings: bool           = False  # delete old session/VAD recordings asynchronously after each recording
-    engine_type:        str            = "whisperlive"  # "whisperlive" | "faster_whisper"
+    engine_type:        str            = "whisperlive"
+    speak:              SpeakConnection = field(default_factory=SpeakConnection)
     vad_silence_gap:    float          = 0.8    # seconds of silence before a new VAD segment is flushed (faster_whisper only)
     vad_aggressiveness: int            = 2      # webrtcvad aggressiveness 0–3 (faster_whisper only)
 
@@ -84,6 +86,18 @@ def load(path: Path = _SETTINGS_FILE) -> Settings:
     raw_vad_agg = data.get("vad_aggressiveness", 2)
     vad_aggressiveness = int(raw_vad_agg) if isinstance(raw_vad_agg, int) and 0 <= raw_vad_agg <= 3 else 2
 
+    raw_speak = data.get("speak")
+    speak = raw_speak if isinstance(raw_speak, dict) else {}
+    defaults = SpeakConnection()
+    raw_host = speak.get("host", defaults.host)
+    try:
+        host = normalize_host(raw_host) if isinstance(raw_host, str) else defaults.host
+    except ValueError:
+        host = defaults.host
+    port = speak.get("port", defaults.port)
+    if type(port) is not int or not 1 <= port <= 65535:
+        port = defaults.port
+
     return Settings(
         language=lang,
         prompts=_fill_prompts(data.get("prompts")),
@@ -95,6 +109,7 @@ def load(path: Path = _SETTINGS_FILE) -> Settings:
         asr_postprocess=bool(data.get("asr_postprocess", False)),
         cleanup_recordings=bool(data.get("cleanup_recordings", False)),
         engine_type=engine_type,
+        speak=SpeakConnection(host, port, speak.get("tls") is True, speak.get("has_key") is True),
         vad_silence_gap=vad_silence_gap,
         vad_aggressiveness=vad_aggressiveness,
     )
@@ -116,6 +131,12 @@ def save(s: Settings, path: Path = _SETTINGS_FILE) -> None:
                     "asr_postprocess":    s.asr_postprocess,
                     "cleanup_recordings": s.cleanup_recordings,
                     "engine_type":        s.engine_type,
+                    "speak": {
+                        "host": s.speak.host,
+                        "port": s.speak.port,
+                        "tls": s.speak.tls,
+                        "has_key": s.speak.has_key,
+                    },
                     "vad_silence_gap":    s.vad_silence_gap,
                     "vad_aggressiveness": s.vad_aggressiveness,
                 },

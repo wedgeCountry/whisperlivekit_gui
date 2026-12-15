@@ -1,3 +1,6 @@
+import asyncio
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk
 from dataclasses import replace
@@ -19,6 +22,10 @@ from transcribe_app.config import DEFAULT_PROMPTS, GPU, LANGUAGE_OPTS
 from transcribe_app.engine_protocol import ENGINE_LABELS, ENGINE_TYPES
 from transcribe_app.i18n import UI_LANGUAGES, t
 from transcribe_app.settings import Settings
+from transcribe_app.speak_connection import (
+    SpeakConnection, SpeakError, error_message, load_api_key, save_api_key,
+    test_connection, valid_api_key,
+)
 
 
 class SettingsDialog:
@@ -167,13 +174,11 @@ class SettingsDialog:
         self._asr_var = tk.BooleanVar(value=self._settings.asr_postprocess)
         self._cleanup_var = tk.BooleanVar(value=self._settings.cleanup_recordings)
         toggles_wrap = tk.Frame(form, bg=C_SURFACE)
-        self._add_toggle_pair(
-            toggles_wrap,
-            [
-                (t("dlg.settings.asr"), self._asr_var),
-                (t("dlg.settings.cleanup_recordings"), self._cleanup_var),
-            ],
+        self._asr_chip = self._make_toggle_chip(toggles_wrap, t("dlg.settings.asr"), self._asr_var)
+        self._cleanup_chip = self._make_toggle_chip(
+            toggles_wrap, t("dlg.settings.cleanup_recordings"), self._cleanup_var,
         )
+        self._cleanup_chip.pack(anchor="w")
         self._add_row(form, 4, "", toggles_wrap, sticky="w")
 
         self._engine_var = tk.StringVar(value=ENGINE_LABELS[self._settings.engine_type])
@@ -183,6 +188,8 @@ class SettingsDialog:
             t("dlg.settings.engine"),
             self._make_combo(form, self._engine_var, [ENGINE_LABELS[k] for k in ENGINE_TYPES], width=28),
         )
+
+        self._build_speak_panel(form)
 
         self._silence_var = tk.StringVar(value=f"{self._settings.vad_silence_gap:.1f}")
         self._silence_spin = ttk.Spinbox(
@@ -196,9 +203,7 @@ class SettingsDialog:
             format="%.1f",
             style="Modern.TSpinbox",
         )
-        self._add_row(form, 6, t("dlg.settings.vad_silence"), self._silence_spin)
-        self._engine_var.trace_add("write", lambda *_: self._update_silence_state())
-        self._update_silence_state()
+        self._add_row(form, 7, t("dlg.settings.vad_silence"), self._silence_spin)
 
         prompt_wrap = tk.Frame(form, bg=C_SURFACE)
         prompt_wrap.columnconfigure(0, weight=1)
@@ -225,14 +230,17 @@ class SettingsDialog:
         )
         self._prompt_text.pack(padx=1, pady=1)
         self._prompt_text.insert(tk.END, self._settings.prompts[self._settings.language])
-        self._add_row(form, 7, t("dlg.settings.prompt"), prompt_wrap, sticky="ew")
+        self._add_row(form, 8, t("dlg.settings.prompt"), prompt_wrap, sticky="ew")
 
         self._lang_var.trace_add("write", self._on_lang_change)
 
         btn_row = tk.Frame(outer, bg=C_BG)
         btn_row.grid(row=2, column=0, sticky="e", pady=(10, 0))
-        make_btn(btn_row, t("dlg.settings.reset"), self._reset).pack(side=tk.LEFT, padx=(0, 8))
+        self._reset_btn = make_btn(btn_row, t("dlg.settings.reset"), self._reset)
+        self._reset_btn.pack(side=tk.LEFT, padx=(0, 8))
         make_btn(btn_row, t("dlg.settings.save"), self._save, primary=True).pack(side=tk.LEFT)
+        self._engine_var.trace_add("write", self._update_engine_state)
+        self._update_engine_state()
 
     def _apply_initial_size(self) -> None:
         self._parent.update_idletasks()
@@ -262,18 +270,6 @@ class SettingsDialog:
             font=self._META_FONT,
         ).grid(row=row, column=0, sticky="nw", padx=(0, 10), pady=(0, 8))
         widget.grid(row=row, column=1, sticky=sticky, pady=(0, 8))
-
-    def _add_toggle_pair(
-        self,
-        parent: tk.Widget,
-        toggles: list[tuple[str, tk.BooleanVar]],
-    ) -> None:
-        for index, (label, variable) in enumerate(toggles):
-            self._make_toggle_chip(parent, label, variable).pack(
-                side=tk.TOP,
-                anchor="w",
-                pady=(0, 8) if index < len(toggles) - 1 else (0, 0),
-            )
 
     def _make_toggle_chip(self, parent: tk.Widget, label: str, variable: tk.BooleanVar) -> tk.Frame:
         chip = tk.Frame(
@@ -335,9 +331,112 @@ class SettingsDialog:
         redraw()
         return chip
 
-    def _update_silence_state(self) -> None:
-        engine_key = next((k for k, v in ENGINE_LABELS.items() if v == self._engine_var.get()), "whisperlive")
-        self._silence_spin.config(state="normal" if engine_key == "faster_whisper" else "disabled")
+    def _build_speak_panel(self, form: tk.Widget) -> None:
+        self._speak_panel = tk.Frame(form, bg=C_SURFACE, highlightbackground=C_BORDER,
+                                     highlightthickness=1, padx=10, pady=8)
+        self._speak_panel.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self._speak_panel.columnconfigure(1, weight=1)
+        self._speak_host = tk.StringVar(value=self._settings.speak.host)
+        self._speak_port = tk.StringVar(value=str(self._settings.speak.port))
+        self._speak_tls = tk.BooleanVar(value=self._settings.speak.tls)
+        self._speak_key = tk.StringVar()
+        self._stored_key = ""
+        self._key_loaded = False
+        self._speak_result = tk.StringVar()
+        self._test_poll_id: str | None = None
+        self._win.bind("<Destroy>", self._cancel_test_poll, add=True)
+        for row, name, var, width, mask in (
+            (0, "host", self._speak_host, 32, ""),
+            (1, "port", self._speak_port, 8, ""),
+            (2, "key", self._speak_key, 32, "*"),
+        ):
+            self._add_row(self._speak_panel, row, t(f"dlg.speak.{name}"),
+                          ttk.Entry(self._speak_panel, textvariable=var, width=width,
+                                    show=mask, exportselection=not mask))
+        self._add_row(self._speak_panel, 3, "", ttk.Checkbutton(
+            self._speak_panel, text=t("dlg.speak.tls"), variable=self._speak_tls,
+        ))
+        self._test_button = make_btn(self._speak_panel, t("dlg.speak.test"), self._test_speak)
+        self._test_button.grid(row=4, column=0, sticky="w")
+        tk.Label(self._speak_panel, textvariable=self._speak_result, bg=C_SURFACE,
+                 fg=C_TEXT, wraplength=275, justify=tk.LEFT).grid(row=4, column=1, sticky="w")
+        tk.Label(self._speak_panel, text=t("dlg.speak.hint"), bg=C_SURFACE, fg=C_MUTED,
+                 wraplength=390, justify=tk.LEFT).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+    def _engine_key(self) -> str:
+        return next((k for k, v in ENGINE_LABELS.items() if v == self._engine_var.get()), "whisperlive")
+
+    def _update_engine_state(self, *_) -> None:
+        engine = self._engine_key()
+        remote = engine == "speak"
+        self._silence_spin.config(state="normal" if engine == "faster_whisper" else "disabled")
+        self._speed_combo.config(state="disabled" if remote else "readonly")
+        self._device_combo.config(state="readonly" if GPU and not remote else "disabled")
+        self._prompt_text.config(state=tk.DISABLED if remote else tk.NORMAL)
+        self._reset_btn.config(state=tk.DISABLED if remote else tk.NORMAL)
+        if remote:
+            self._asr_chip.pack_forget()
+            self._speak_panel.grid()
+            if not self._key_loaded:
+                self._key_loaded = True
+                if self._settings.speak.has_key:
+                    try:
+                        self._stored_key = load_api_key()
+                        self._speak_key.set(self._stored_key)
+                    except SpeakError as exc:
+                        self._speak_result.set(t(str(exc)))
+        else:
+            self._asr_chip.pack(before=self._cleanup_chip, anchor="w", pady=(0, 8))
+            self._speak_panel.grid_remove()
+
+    def _connection_fields(self) -> tuple[SpeakConnection, str] | None:
+        key = self._speak_key.get().strip()
+        try:
+            connection = SpeakConnection(self._speak_host.get(), int(self._speak_port.get()),
+                                         self._speak_tls.get(), bool(key))
+        except ValueError:
+            self._speak_result.set(t("dlg.speak.invalid"))
+            return None
+        if not valid_api_key(key):
+            self._speak_result.set(t("speak.error.key_format"))
+            return None
+        return connection, key
+
+    def _test_speak(self) -> None:
+        fields = self._connection_fields()
+        if fields is None:
+            return
+        connection, key = fields
+        language = LANGUAGE_OPTS[self._lang_var.get()]["lan"]
+        result: queue.Queue[str] = queue.Queue()
+        self._test_button.config(state=tk.DISABLED)
+        self._speak_result.set(t("dlg.speak.testing"))
+
+        def run() -> None:
+            try:
+                asyncio.run(test_connection(connection, language, key))
+            except Exception as exc:
+                result.put(error_message(exc))
+            else:
+                result.put(t("dlg.speak.test_ok"))
+
+        def poll() -> None:
+            self._test_poll_id = None
+            try:
+                message = result.get_nowait()
+            except queue.Empty:
+                self._test_poll_id = self._win.after(75, poll)
+            else:
+                self._speak_result.set(message)
+                self._test_button.config(state=tk.NORMAL)
+
+        threading.Thread(target=run, daemon=True).start()
+        self._test_poll_id = self._win.after(75, poll)
+
+    def _cancel_test_poll(self, event) -> None:
+        if event.widget is self._win and self._test_poll_id is not None:
+            self._win.after_cancel(self._test_poll_id)
+            self._test_poll_id = None
 
     @staticmethod
     def _speed_key(label: str) -> str:
@@ -345,8 +444,11 @@ class SettingsDialog:
 
     def _on_lang_change(self, *_) -> None:
         lang = self._lang_var.get()
+        self._prompt_text.config(state=tk.NORMAL)
         self._prompt_text.delete("1.0", tk.END)
         self._prompt_text.insert(tk.END, self._settings.prompts[lang])
+        if self._engine_key() == "speak":
+            self._prompt_text.config(state=tk.DISABLED)
 
     def _reset(self) -> None:
         lang = self._lang_var.get()
@@ -358,7 +460,19 @@ class SettingsDialog:
         speed = self._speed_key(self._speed_var.get())
         ui_lang = next((k for k, v in UI_LANGUAGES.items() if v == self._ui_lang_var.get()), "en")
         compute_device = self._device_var.get()
-        engine_type = next((k for k, v in ENGINE_LABELS.items() if v == self._engine_var.get()), "whisperlive")
+        engine_type = self._engine_key()
+        speak = self._settings.speak
+        if engine_type == "speak":
+            fields = self._connection_fields()
+            if fields is None:
+                return
+            speak, key = fields
+            if key != self._stored_key or speak.has_key != self._settings.speak.has_key:
+                try:
+                    save_api_key(key)
+                except SpeakError as exc:
+                    self._speak_result.set(t(str(exc)))
+                    return
         new_prompts = {**self._settings.prompts, lang: self._prompt_text.get("1.0", tk.END).strip()}
         try:
             silence_gap = round(max(0.1, min(10.0, float(self._silence_var.get()))), 1)
@@ -374,6 +488,7 @@ class SettingsDialog:
             asr_postprocess=self._asr_var.get(),
             cleanup_recordings=self._cleanup_var.get(),
             engine_type=engine_type,
+            speak=speak,
             vad_silence_gap=silence_gap,
         ))
         self._win.destroy()

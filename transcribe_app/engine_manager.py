@@ -264,50 +264,35 @@ class EngineManager(EngineManagerProtocol):
         """
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("open_mic_stream must be called from the UI (main) thread")
+        callback = self._make_audio_callback(self._async_engine.processor, self._loop)  # type: ignore[arg-type]
+        self._stream = self.open_input_stream(callback, device, self._on_status, stream_factory)
+
+    @classmethod
+    def open_input_stream(cls, callback, device, on_status, stream_factory=None):
+        """Open and start the 16 kHz microphone stream (shared with Speak)."""
         import sounddevice as sd  # noqa: PLC0415
 
-        sample_rate = SAMPLE_RATE
-        dtype = DTYPE
-
         kwargs = dict(
-            samplerate=sample_rate, channels=CHANNELS, dtype=dtype,
-            blocksize=int(sample_rate * CHUNK_SECONDS),
-            callback=self._make_audio_callback(self._async_engine.processor, self._loop),  # type: ignore[arg-type]
-            device=device,
+            samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE,
+            blocksize=int(SAMPLE_RATE * CHUNK_SECONDS), callback=callback, device=device,
         )
         if stream_factory is not None:
             stream = stream_factory(**kwargs)
         elif IS_WINDOWS:
             attempts: list[tuple[dict, dict, "Callable[[], None] | None"]] = []
-            if self._device_uses_wasapi(sd, device):
+            if cls._device_uses_wasapi(sd, device):
                 attempts.extend([
-                    (
-                        kwargs,
-                        {"extra_settings": sd.WasapiSettings(exclusive=True)},
-                        None,
-                    ),
-                    (
-                        kwargs,
-                        {},
-                        lambda: self._on_status(t("status.wasapi_shared")),
-                    ),
+                    (kwargs, {"extra_settings": sd.WasapiSettings(exclusive=True)}, None),
+                    (kwargs, {}, lambda: on_status(t("status.wasapi_shared"))),
                 ])
             else:
                 attempts.append((kwargs, {}, None))
             if device is not None:
                 default_kwargs = dict(kwargs, device=None)
-                if self._device_uses_wasapi(sd, None):
+                if cls._device_uses_wasapi(sd, None):
                     attempts.extend([
-                        (
-                            default_kwargs,
-                            {"extra_settings": sd.WasapiSettings(exclusive=True)},
-                            None,
-                        ),
-                        (
-                            default_kwargs,
-                            {},
-                            lambda: self._on_status(t("status.wasapi_shared")),
-                        ),
+                        (default_kwargs, {"extra_settings": sd.WasapiSettings(exclusive=True)}, None),
+                        (default_kwargs, {}, lambda: on_status(t("status.wasapi_shared"))),
                     ])
                 else:
                     attempts.append((default_kwargs, {}, None))
@@ -340,9 +325,8 @@ class EngineManager(EngineManagerProtocol):
                 stream.close()
             except Exception:
                 pass
-            self._stream = None
             raise
-        self._stream = stream
+        return stream
 
     # ── Utilities ─────────────────────────────────────────────────────────────
 

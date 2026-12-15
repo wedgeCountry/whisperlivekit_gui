@@ -2,7 +2,8 @@
 
 The UI depends only on this protocol; concrete implementations live in
 engine_manager.py (WhisperLiveKit streaming) and
-alternative_engine_manager.py (VAD + faster-whisper).
+alternative_engine_manager.py (VAD + faster-whisper), and
+speak_engine_manager.py (remote Speak WebSocket).
 """
 
 from abc import ABC, abstractmethod
@@ -10,12 +11,15 @@ from typing import Callable
 
 import numpy as np
 
-ENGINE_TYPES: tuple[str, ...] = ("whisperlive", "faster_whisper")
+from transcribe_app.speak_connection import SpeakConnection
+
+ENGINE_TYPES: tuple[str, ...] = ("whisperlive", "faster_whisper", "speak")
 
 # Human-readable labels indexed by engine type key.
 ENGINE_LABELS: dict[str, str] = {
     "whisperlive":    "WhisperLive (streaming)",
     "faster_whisper": "Faster Whisper (VAD)",
+    "speak":          "Speak (WebSocket)",
 }
 
 
@@ -79,6 +83,9 @@ def create_engine_manager(
     on_update:   Callable[[str, str], None],
     on_finalise: Callable[[str], None],
     on_open_mic: Callable[[], None],
+    *,
+    speak: SpeakConnection | None = None,
+    on_session_error: Callable[[str, str], None] | None = None,
 ) -> EngineManagerProtocol:
     """Return the right engine manager for *engine_type*.
 
@@ -91,6 +98,16 @@ def create_engine_manager(
     if engine_type == "faster_whisper":
         from transcribe_app.alternative_engine_manager import AlternativeEngineManager  # noqa: PLC0415
         return AlternativeEngineManager(on_status, on_ready, on_update, on_finalise, on_open_mic)
+    if engine_type == "speak":
+        from transcribe_app.speak_engine_manager import SpeakEngineManager  # noqa: PLC0415
+        if on_session_error is None:
+            def on_session_error(committed: str, message: str) -> None:
+                on_finalise(committed)
+                on_status(message)
+        return SpeakEngineManager(
+            on_status, on_ready, on_update, on_finalise, on_open_mic,
+            connection=speak or SpeakConnection(), on_session_error=on_session_error,
+        )
     raise ValueError(
         f"Unknown engine_type: {engine_type!r}  (expected one of {ENGINE_TYPES})"
     )

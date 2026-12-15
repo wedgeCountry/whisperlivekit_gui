@@ -7,7 +7,7 @@ Implemented using [Claude Code](https://claude.ai/code).
 ## Features
 
 - **Live transcription** — continuous speech-to-text with low latency
-- **Two engine backends** — WhisperLive (streaming) or Faster Whisper (VAD-gated)
+- **Three transcription backends** — local WhisperLive or Faster Whisper, or a remote Speak WebSocket
 - **English and German** — with per-language Whisper style prompts for improved accuracy
 - **GPU acceleration** — automatically uses CUDA when available; falls back to CPU
 - **Voice commands** — dictate punctuation, line breaks, headings, and numbered lists by speaking them aloud
@@ -17,7 +17,7 @@ Implemented using [Claude Code](https://claude.ai/code).
 - **Session persistence** — save and load transcripts as plain text files
 - **Adjustable model speed** — Fast (smaller model) or Normal (larger model) per language
 - **Mic gain control** — software amplification applied before the ASR model
-- **Settings persistence** — all preferences saved to `~/.config/transcribe_app/settings.json`
+- **Settings persistence** — preferences in `settings.json`; the Speak API key stays in the OS credential store
 
 ## Requirements
 
@@ -67,8 +67,19 @@ python transcribe_app.py
 |---|---|---|
 | **WhisperLive (streaming)** | Very low — incremental updates while you speak | Dictation, live captions |
 | **Faster Whisper (VAD)** | Low — transcribes after each speech segment | Cleaner output, lower GPU load |
+| **Speak (WebSocket)** | Depends on the server and network; supports live previews | Run speech recognition on a separate server |
 
 Select the backend in **Edit → Settings → Engine**.
+
+### Connect to a Speak STT server
+
+1. Select **Speak (WebSocket)** in Settings. Enter the host (a hostname or IP address, not a URL) and port. The defaults are `127.0.0.1` and `8000`.
+2. Enter the server's `SPEAK_API_KEY`, or leave it blank for an unauthenticated loopback server. Enable **Use TLS** for a server or reverse proxy that supports `wss://`. Use TLS for remote connections: `ws://` sends both your microphone audio and API key in cleartext.
+3. Click **Test connection** to check authentication and the `/v1/stt/stream` endpoint without recording audio. Click **Save**, then **Record**.
+
+The GUI saves the host, port and TLS setting; the masked API key is stored in Windows Credential Manager, macOS Keychain, or Linux Secret Service. On Linux, an unlocked Secret Service keyring is required to save a key (it is not needed for a keyless server).
+
+Speak uses the GUI's selected English/German language. Model, device, style prompt, VAD and ASR re-transcription are local-engine options and do not apply. If the connection drops or hits the server's session limit (five minutes by default), recording stops, provisional text is discarded, and confirmed text is kept. Start another recording to reconnect.
 
 ## Model Selection
 
@@ -105,7 +116,7 @@ Open **Edit → Settings** to configure:
 
 - **Language** — English or Deutsch
 - **Model** — Fast or Normal speed
-- **Engine** — WhisperLive or Faster Whisper
+- **Engine** — WhisperLive, Faster Whisper, or Speak (WebSocket)
 - **Device** — CUDA or CPU
 - **Interface** — English or German UI
 - **Style Prompt** — custom text prepended to each Whisper inference

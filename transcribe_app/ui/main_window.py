@@ -102,15 +102,21 @@ class TranscriptionApp:
 
     def _make_manager(self) -> EngineManagerProtocol:
         """Create the engine manager for the current settings.engine_type."""
+        self._active_engine_type = self._settings.engine_type
+        self._active_speak = self._settings.speak
+        if self._using_speak:
+            on_open_mic = lambda: self._ui_queue.put(("open_mic",))
+        else:
+            on_open_mic = lambda: self.root.after(0, self._open_mic_stream_from_ui)
         return create_engine_manager(
-            self._settings.engine_type,
+            self._active_engine_type,
             on_status=lambda msg: self._ui_queue.put(("status", msg)),
             on_ready=lambda ok: self._ui_queue.put(("enable_controls", ok)),
             on_update=lambda c, b: self._ui_queue.put(("update", c, b)),
             on_finalise=lambda c: self._ui_queue.put(("finalise", c)),
-            # on_open_mic references self._mgr by name so that after _recreate_manager
-            # replaces self._mgr, the new manager's open_mic_stream is called.
-            on_open_mic=lambda: self.root.after(0, self._open_mic_stream_from_ui),
+            on_open_mic=on_open_mic,
+            speak=self._active_speak,
+            on_session_error=lambda c, msg: self._ui_queue.put(("session_error", c, msg)),
         )
 
     def _open_mic_stream_from_ui(self) -> None:
@@ -146,6 +152,8 @@ class TranscriptionApp:
         self._engine_ready = False
         set_button_enabled(self._record_btn, False)
         self._mgr = self._make_manager()
+        self._speed_combo.config(state="disabled" if self._using_speak else "readonly")
+        self._subtitle_label.config(text=self._ready_status())
         self._mgr.mic_gain = self._settings.mic_gain
         if hasattr(self._mgr, "vad_silence_gap"):
             self._mgr.vad_silence_gap = self._settings.vad_silence_gap
@@ -220,7 +228,7 @@ class TranscriptionApp:
         self._title_label.pack(anchor="w")
         self._subtitle_label = tk.Label(
             title_text,
-            text=t("status.ready", lang=self._settings.language),
+            text=self._ready_status(),
             bg=C_HEADER,
             fg=C_MUTED,
             font=F_SMALL,
@@ -260,6 +268,8 @@ class TranscriptionApp:
             font=("TkDefaultFont", 10),
             style="Modern.TCombobox",
         )
+        if self._using_speak:
+            self._speed_combo.config(state="disabled")
         self._speed_combo.pack(anchor="w", pady=(4, 0))
         self._speed_combo.bind("<<ComboboxSelected>>", self._on_speed_change)
 
@@ -317,7 +327,7 @@ class TranscriptionApp:
         # Row 3/4 — status bar
         _use_gpu = self._settings.compute_device == "cuda"
         self._status_var = tk.StringVar(
-            value=loading_status(
+            value=t("speak.status.ready", lang=self._settings.language) if self._using_speak else loading_status(
                 get_model_size(self._settings.language, self._settings.model_speed, _use_gpu),
                 self._settings.language,
                 _use_gpu,
@@ -337,6 +347,13 @@ class TranscriptionApp:
         self._text.bind("<KeyPress-space>",  self._on_space_press)   # intercept before Text class binding
         self.root.bind("<KeyPress-space>",   self._on_space_press)   # catch when text not focused
         self.root.bind("<KeyRelease-space>", self._on_space_release)
+
+    @property
+    def _using_speak(self) -> bool:
+        return self._active_engine_type == "speak"
+
+    def _ready_status(self) -> str:
+        return t("speak.status.ready" if self._using_speak else "status.ready", lang=self._settings.language)
 
     def _set_record_btn_state(self) -> None:
         """Enable the record button only when engine is ready AND no session is draining."""
@@ -388,7 +405,7 @@ class TranscriptionApp:
         """Re-render all static UI text in the active interface language."""
         self.root.title(t("window.title"))
         self._title_label.config(text=t("window.title"))
-        self._subtitle_label.config(text=t("status.ready", lang=self._settings.language))
+        self._subtitle_label.config(text=self._ready_status())
         for menu, idx, key in self._menu_labels:
             menu.entryconfigure(idx, label=t(key))
         # Header labels
@@ -407,11 +424,22 @@ class TranscriptionApp:
     def _reload_engine(self, lang: str) -> None:
         if self._recording:
             self._stop_recording()
+        if self._using_speak and self._session_draining:
+            self._pending_engine_action = lambda: self._reload_engine(lang)
+            return
+        if self._active_engine_type != self._settings.engine_type or (
+            self._using_speak and self._active_speak != self._settings.speak
+        ):
+            self._recreate_manager()
+            return
         self._engine_ready = False
         set_button_enabled(self._record_btn, False)
-        use_gpu = self._settings.compute_device == "cuda"
-        self._status_var.set(loading_status(get_model_size(lang, self._settings.model_speed, use_gpu), lang, use_gpu))
-        self.root.config(cursor="watch")
+        if self._using_speak:
+            self._subtitle_label.config(text=self._ready_status())
+        else:
+            use_gpu = self._settings.compute_device == "cuda"
+            self._status_var.set(loading_status(get_model_size(lang, self._settings.model_speed, use_gpu), lang, use_gpu))
+            self.root.config(cursor="watch")
         self._mgr.reload(lang, self._settings.prompts[lang], self._settings.model_speed, self._settings.compute_device)
 
     # ── Recording ──────────────────────────────────────────────────────────────
@@ -474,7 +502,7 @@ class TranscriptionApp:
         self._mgr.mic_gain = self._settings.mic_gain
 
         # Start audio capture for post-recording re-transcription (if enabled).
-        if self._settings.asr_postprocess:
+        if self._settings.asr_postprocess and not self._using_speak:
             from transcribe_app.session_file_manager import SessionFileManager  # noqa: PLC0415
             self._session_mgr    = SessionFileManager(wav_dir=SESSIONS_DIR, diff_dir=DIFF_DIR)
             self._mgr.audio_sink = self._session_mgr.write_chunk
@@ -519,19 +547,29 @@ class TranscriptionApp:
                             self._set_record_btn_state()
                         # else: keep disabled — status bar already shows the error
                         self.root.config(cursor="")
+                    case "open_mic":
+                        if self._recording:
+                            self._open_mic_stream_from_ui()
                     case "update":
                         _, committed, buffer = msg
                         self._set_text(committed, buffer)
-                    case "finalise":
-                        _, committed = msg
-                        self._set_text(committed, "")
+                    case "finalise" | "session_error":
+                        if self._recording and self._using_speak:
+                            self._stop_recording()  # server ended the session; release the mic and reset controls
+                        self._set_text(msg[1], "")
                         self._postprocess()  # owns re-enabling the record button
+                        if msg[0] == "session_error":
+                            if self._status_restore_id is not None:
+                                self.root.after_cancel(self._status_restore_id)
+                                self._status_restore_id = None
+                            self._status_var.set(msg[2])
         except queue.Empty:
             pass
 
         # Auto-restructure after 5 s of silence while recording
         if (
             self._recording
+            and not self._using_speak  # a Speak partial can still be replaced after a pause
             and self._last_text_time > 0.0
             and (time.monotonic() - self._last_text_time) > 5.0
         ):
@@ -562,9 +600,12 @@ class TranscriptionApp:
             else:
                 self._absorbed_committed = ""
 
-        prompt = self._settings.prompts[self._settings.language]
-        display_committed = clean(strip_prompt_leak(display_committed, prompt))
-        display_buffer    = clean(strip_prompt_leak(buffer, prompt))
+        if not self._using_speak:
+            prompt = self._settings.prompts[self._settings.language]
+            display_committed = strip_prompt_leak(display_committed, prompt)
+            buffer = strip_prompt_leak(buffer, prompt)
+        display_committed = clean(display_committed)
+        display_buffer = clean(buffer)
 
         sig = display_committed + "\x00" + display_buffer
         if sig != self._last_display_sig:
@@ -676,7 +717,7 @@ class TranscriptionApp:
         self._session_draining = False
         self._schedule_recording_cleanup()
         if not self._finalise_session():
-            self._status_var.set(t("status.ready", lang=self._settings.language))
+            self._status_var.set(self._ready_status())
 
     def _do_retranscribe(self, session_mgr: SessionFileManager, live_text: str) -> "str | None":
         """Background task: re-transcribe captured WAV files via the engine protocol and write a diff."""
@@ -807,7 +848,7 @@ class TranscriptionApp:
         self._status_restore_id = None
         self._status_var.set(
             t("status.recording") if self._recording
-            else t("status.ready", lang=self._settings.language)
+            else self._ready_status()
         )
 
     def _copy_text(self) -> None:
@@ -877,7 +918,6 @@ class TranscriptionApp:
             old_speed       = self._settings.model_speed
             old_ui_lang     = self._settings.ui_language
             old_device      = self._settings.compute_device
-            old_engine_type = self._settings.engine_type
             old_silence_gap = self._settings.vad_silence_gap
             self._settings = new
             settings_io.save(self._settings)
@@ -888,14 +928,15 @@ class TranscriptionApp:
                 self._apply_ui_lang()
 
             # Determine which engine action is needed (if any).
-            if new.engine_type != old_engine_type:
+            if new.engine_type != self._active_engine_type or (self._using_speak and new.speak != self._active_speak):
                 action = self._recreate_manager
-            elif (
-                new.language != old_lang
-                or new.prompts[new.language] != old_prompt
-                or new.model_speed != old_speed
-                or new.compute_device != old_device
-                or new.vad_silence_gap != old_silence_gap
+            elif new.language != old_lang or (
+                not self._using_speak and (
+                    new.prompts[new.language] != old_prompt
+                    or new.model_speed != old_speed
+                    or new.compute_device != old_device
+                    or new.vad_silence_gap != old_silence_gap
+                )
             ):
                 if hasattr(self._mgr, "vad_silence_gap"):
                     self._mgr.vad_silence_gap = new.vad_silence_gap
