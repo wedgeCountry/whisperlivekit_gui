@@ -413,12 +413,15 @@ class AsyncEngine:
         # dropped even if the coroutine is still draining on the event loop.
         self._session_gen += 1
         my_gen = self._session_gen
+        _log.debug("_run_session: starting session gen=%d", my_gen)
 
         # Keep a local reference so the finally block always cleans up *this*
         # session's processor, not a replacement created by a concurrent restart.
         processor = _AudioProcessor(transcription_engine=self._engine)  # type: ignore[misc]
         self._processor = processor
+        _log.debug("_run_session: creating AudioProcessor tasks")
         results_gen = await processor.create_tasks()
+        _log.debug("_run_session: AudioProcessor tasks created, signaling UI to open mic")
         # Signal the UI thread to open the mic stream via root.after(0, …)
         self._on_open_mic()
 
@@ -434,25 +437,31 @@ class AsyncEngine:
         # again without restarting the app.
         _RESULTS_STEP_TIMEOUT = 30.0
 
+        _step_count = 0
         try:
             while True:
+                _step_count += 1
                 try:
                     front_data = await asyncio.wait_for(
                         results_gen.__anext__(),
                         timeout=_RESULTS_STEP_TIMEOUT,
                     )
+                    _log.debug("_run_session: step %d yielded: lines=%d buffer=%r",
+                               _step_count, len(front_data.lines), front_data.buffer_transcription[:80] if front_data.buffer_transcription else "")
                 except StopAsyncIteration:
+                    _log.debug("_run_session: results_gen exhausted after %d steps", _step_count)
                     break
                 except asyncio.TimeoutError:
                     _log.warning(
-                        "results_gen step timed out after %.0f s — force-closing session",
-                        _RESULTS_STEP_TIMEOUT,
+                        "_run_session: results_gen step %d timed out after %.0f s — force-closing session",
+                        _step_count, _RESULTS_STEP_TIMEOUT,
                     )
                     break
 
                 # A new session was started (or this task was cancelled) — stop
                 # updating the UI immediately so only one session drives the display.
                 if my_gen != self._session_gen:
+                    _log.debug("_run_session: session gen %d superseded by %d — stopping", my_gen, self._session_gen)
                     break
 
                 # front_data.lines is the complete current snapshot of committed
@@ -473,13 +482,17 @@ class AsyncEngine:
 
             if my_gen == self._session_gen:
                 final = f"{committed_text} {last_partial}".strip() if last_partial else committed_text
+                _log.debug("_run_session: finalising session gen=%d with %d chars", my_gen, len(final))
                 self._on_finalise(final)
+            else:
+                _log.debug("_run_session: session gen=%d superseded, skipping finalise", my_gen)
 
         finally:
+            _log.debug("_run_session: cleaning up session gen=%d", my_gen)
             # EngineManager.stop_session() sends None to process_audio to flush;
             # here we just close the generator and release processor resources.
             for coro in (results_gen.aclose(), processor.cleanup()):
                 try:
                     await coro
                 except Exception:
-                    pass
+                    _log.debug("_run_session: cleanup error (ignored)", exc_info=True)

@@ -486,6 +486,7 @@ class TranscriptionApp:
             self._stop_recording()
 
     def _start_recording(self) -> None:
+        _log.debug("_start_recording: engine_type=%s", self._active_engine_type)
         self._recording = True
         self._record_btn.config(
             text=t("btn.stop"),
@@ -518,6 +519,7 @@ class TranscriptionApp:
         self._mgr.start_session()
 
     def _stop_recording(self) -> None:
+        _log.debug("_stop_recording: engine_type=%s", self._active_engine_type)
         self._recording = False
         self._session_draining = True
         self._record_btn.config(
@@ -559,11 +561,14 @@ class TranscriptionApp:
                         _, committed, buffer = msg
                         self._set_text(committed, buffer)
                     case "finalise" | "session_error":
+                        _log.debug("_poll_ui: received %s (recording=%s, using_speak=%s)", msg[0], self._recording, self._using_speak)
                         if self._recording and self._using_speak:
+                            _log.info("_poll_ui: server ended session while recording — stopping")
                             self._stop_recording()  # server ended the session; release the mic and reset controls
                         self._set_text(msg[1], "")
                         self._postprocess()  # owns re-enabling the record button
                         if msg[0] == "session_error":
+                            _log.warning("_poll_ui: session error: %s", msg[2])
                             if self._status_restore_id is not None:
                                 self.root.after_cancel(self._status_restore_id)
                                 self._status_restore_id = None
@@ -578,6 +583,7 @@ class TranscriptionApp:
             and self._last_text_time > 0.0
             and (time.monotonic() - self._last_text_time) > 5.0
         ):
+            _log.debug("_poll_ui: auto-restructure after %.1fs of silence", time.monotonic() - self._last_text_time)
             self._restructure()
 
         self.root.after(50, self._poll_ui)
@@ -926,8 +932,17 @@ class TranscriptionApp:
             old_ui_lang     = self._settings.ui_language
             old_device      = self._settings.compute_device
             old_silence_gap = self._settings.vad_silence_gap
+            old_log_level   = self._settings.log_level
             self._settings = new
             settings_io.save(self._settings)
+
+            # Apply log level change immediately
+            if new.log_level != old_log_level:
+                import logging as _logging
+                level_map = {"debug": _logging.DEBUG, "info": _logging.INFO,
+                             "warning": _logging.WARNING, "error": _logging.ERROR}
+                _logging.getLogger().setLevel(level_map.get(new.log_level, _logging.DEBUG))
+                _log.info("Log level changed to %s", new.log_level)
             self._lang_var.set(new.language)
             self._speed_var.set(t(f"speed.{new.model_speed}"))
             if new.ui_language != old_ui_lang:

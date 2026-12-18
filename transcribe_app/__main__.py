@@ -122,46 +122,67 @@ def _apply_initial_window_geometry(root: tk.Tk) -> None:
     root.geometry(f"{width}x{height}+{x}+{y}")
 
 
-def _fix_frozen_streams() -> None:
-    """In a windowless (console=False) PyInstaller exe, sys.stdout and sys.stderr
-    are None.  Any code that writes to them (tqdm, logging, print) would crash with
-    AttributeError.  Redirect both to a log file next to the executable so that
-    tqdm progress bars and error messages are preserved for debugging.
+_LOG_LEVELS = {
+    "debug":   logging.DEBUG,
+    "info":    logging.INFO,
+    "warning": logging.WARNING,
+    "error":   logging.ERROR,
+}
 
-    Also installs a logging handler so that module-level _log.debug/info/warning
-    calls appear in the same file — useful for diagnosing loading hangs.
+
+def _setup_logging() -> None:
+    """Configure root logging from the saved log_level setting.
+
+    For frozen (PyInstaller windowless) builds, also redirects stdout/stderr
+    to a log file next to the executable so nothing is lost.
     """
-    if not getattr(sys, "frozen", False):
-        return
+    from transcribe_app.settings import load as load_settings
 
     try:
-        log_dir = os.path.dirname(sys.executable)
-        log_path = os.path.join(log_dir, "transcribe_app.log")
-        log_file = open(log_path, "w", encoding="utf-8", buffering=1)
-    except OSError:
-        import io
-        log_file = io.StringIO()  # type: ignore[assignment]
+        settings = load_settings()
+        level = _LOG_LEVELS.get(settings.log_level, logging.DEBUG)
+    except Exception:
+        level = logging.DEBUG
 
-    if sys.stdout is None:
-        sys.stdout = log_file
-    if sys.stderr is None:
-        sys.stderr = log_file
+    log_file = None
+    if getattr(sys, "frozen", False):
+        try:
+            log_dir = os.path.dirname(sys.executable)
+            log_path = os.path.join(log_dir, "transcribe_app.log")
+            log_file = open(log_path, "w", encoding="utf-8", buffering=1)
+        except OSError:
+            import io
+            log_file = io.StringIO()  # type: ignore[assignment]
 
-    # Wire up the Python logging system to the same file.
-    handler = logging.StreamHandler(log_file)
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
-    ))
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
+
+    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+
+    if log_file is not None:
+        handler = logging.StreamHandler(log_file)
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(fmt)
+
     root_logger = logging.getLogger()
     root_logger.addHandler(handler)
-    root_logger.setLevel(logging.DEBUG)
+    root_logger.setLevel(level)
+
+    # Keep noisy third-party loggers at WARNING unless the user explicitly
+    # asked for debug — their DEBUG output is voluminous and rarely useful.
+    if level > logging.DEBUG:
+        logging.getLogger("whisperlivekit").setLevel(logging.WARNING)
+        logging.getLogger("whisperlivekit.audio_processor").setLevel(logging.WARNING)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def main() -> None:
     from transcribe_app.recording_cleanup import delete_all_recording_artifacts
     from transcribe_app.ui.main_window import TranscriptionApp
-    logging.getLogger("whisperlivekit").setLevel(logging.WARNING)
-    logging.getLogger("whisperlivekit.audio_processor").setLevel(logging.WARNING)
     delete_all_recording_artifacts()
     _apply_windows_app_id()
     root = tk.Tk()
@@ -176,5 +197,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    _fix_frozen_streams()
+    _setup_logging()
     main()
