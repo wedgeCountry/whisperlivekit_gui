@@ -4,7 +4,9 @@ import asyncio
 import json
 import logging
 import queue
+import threading
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -16,8 +18,10 @@ from transcribe_app.engine_protocol import create_engine_manager
 from transcribe_app.i18n import t
 from transcribe_app.settings import Settings, load, save
 from transcribe_app.speak_connection import (
-    SpeakConnection, error_message, load_api_key, save_api_key, test_connection as probe_connection,
+    SpeakConnection, SpeakError, error_message, load_api_key, post_stt_wav, save_api_key,
+    test_connection as probe_connection, wav_bytes,
 )
+from transcribe_app.speak_engine_manager import _Session
 from transcribe_app.ui.main_window import TranscriptionApp
 
 
@@ -219,6 +223,119 @@ def test_probe_never_follows_redirect_with_api_key():
 
     asyncio.run(run())
     assert not redirected
+
+
+def test_backlog_drops_oldest_chunk_instead_of_faulting(monkeypatch):
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.AUDIO_QUEUE_MAX", 2)
+    mic = MagicMock()
+    open_stream = MagicMock(return_value=mic)
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", open_stream)
+    events = queue.Queue()
+    manager = create_engine_manager(
+        "speak", lambda msg: None, lambda ok: events.put(("ready", ok)),
+        lambda committed, partial: None, lambda committed: None, lambda: None,
+        speak=SpeakConnection(port=1),
+    )
+    try:
+        manager._session = _Session()
+        manager.open_mic_stream()
+        callback = open_stream.call_args.args[0]
+        chunk = np.array([[7]], dtype=np.int16)
+        for _ in range(5):
+            callback(chunk, 1, None, None)
+        session = manager._session
+        assert session.fault is None
+        assert session.dropped == 3
+        assert session.audio.qsize() == 2
+        assert len(session.chunks) == 5  # nothing is lost for the WAV fallback
+    finally:
+        manager.shutdown()
+
+
+def test_stream_failure_recovers_via_wav_fallback(monkeypatch):
+    events = queue.Queue()
+    mic = MagicMock()
+    open_stream = MagicMock(return_value=mic)
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", open_stream)
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.FINAL_TIMEOUT", 0.5)
+    calls = []
+
+    def fake_post(connection, language, key, wav, timeout=120.0):
+        calls.append((language, wav))
+        return "Recovered text"
+
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.post_stt_wav", fake_post)
+
+    async def handler(ws):
+        await ws.send('{"type":"final","text":"Keep this"}')
+        while True:
+            msg = await ws.recv()
+            if isinstance(msg, str):
+                assert json.loads(msg) == {"type": "end"}
+                break
+        await ws.wait_closed()
+
+    async def run():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            manager = _manager(server, events)
+            try:
+                manager.start("English", "")
+                assert await _next(events) == ("ready", True)
+                manager.start_session()
+                assert await _next(events) == ("open_mic",)
+                manager.open_mic_stream()
+                callback = open_stream.call_args.args[0]
+                callback(np.array([[1000]], dtype=np.int16), 1, None, None)
+                manager.stop_session()
+                assert await _next(events) == ("update", "Keep this", "")
+                assert await _next(events) == ("finalise", "Recovered text")
+                assert events.empty()
+            finally:
+                manager.shutdown()
+
+    asyncio.run(run())
+    assert len(calls) == 1
+    language, wav = calls[0]
+    assert language == "en"
+    assert wav.startswith(b"RIFF") and wav.endswith(np.array([[1000]], dtype="<i2").tobytes())
+
+
+def test_post_stt_wav_roundtrip_and_auth_error():
+    received = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received["path"] = self.path
+            received["auth"] = self.headers.get("Authorization")
+            received["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+            if received["auth"] != "Bearer secret-key":
+                self.send_response(HTTPStatus.UNAUTHORIZED)
+                self.end_headers()
+                return
+            payload = json.dumps({"text": "Hallo Welt", "language": "de"}).encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        connection = SpeakConnection("127.0.0.1", server.server_address[1])
+        wav = wav_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+        assert post_stt_wav(connection, "de", "secret-key", wav) == "Hallo Welt"
+        assert received["path"] == "/v1/stt?language=de"
+        assert received["auth"] == "Bearer secret-key"
+        assert wav in received["body"]
+        with pytest.raises(SpeakError) as exc:
+            post_stt_wav(connection, "de", "wrong-key", wav)
+        assert str(exc.value) == "speak.error.auth"
+    finally:
+        server.shutdown()
 
 
 def test_gui_recovers_from_remote_error():

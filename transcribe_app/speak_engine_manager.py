@@ -1,4 +1,11 @@
-"""Remote transcription backend: one Speak WebSocket per recording."""
+"""Remote transcription backend: one Speak WebSocket per recording.
+
+Reliability (learned from the speak web example): the microphone opens
+immediately and audio buffers while the socket connects; a full queue drops
+the oldest chunk instead of killing the session; a stalled send only marks
+the stream broken, and the whole recording is then recovered through the
+non-streaming POST /v1/stt (WAV upload fallback).
+"""
 
 import asyncio
 import queue
@@ -16,14 +23,25 @@ from transcribe_app.engine_protocol import EngineManagerProtocol
 from transcribe_app.i18n import t
 from transcribe_app.speak_connection import (
     END_MESSAGE, FINAL_TIMEOUT, OPEN_TIMEOUT, SpeakConnection, SpeakError,
-    connect_speak, error_message, load_api_key, parse_event,
+    connect_speak, error_message, load_api_key, parse_event, post_stt_wav, wav_bytes,
 )
+
+# PortAudio -> network thread buffer, in chunks. Bounded so a stalled server
+# can't grow it indefinitely (~5 min at 0.3 s chunks, matching the server's
+# session limit); on overflow the oldest chunk is dropped, never a fault.
+AUDIO_QUEUE_MAX = 1000
+
+
+class _StreamBroken(Exception):
+    """Internal: a send stalled; the session is recovered via the WAV fallback."""
 
 
 @dataclass
 class _Session:
-    # PortAudio -> network thread. A stalled server can't grow this indefinitely.
-    audio: queue.Queue[bytes] = field(default_factory=lambda: queue.Queue(maxsize=16))
+    audio: queue.Queue[bytes] = field(default_factory=lambda: queue.Queue(maxsize=AUDIO_QUEUE_MAX))
+    chunks: list[bytes] = field(default_factory=list)  # full recording, kept for the WAV fallback
+    stream_broken: bool = False
+    dropped: int = 0
     finished: threading.Event = field(default_factory=threading.Event)
     deadline: float | None = None  # set by Tk after closing the microphone
     fault: str | None = None
@@ -74,6 +92,9 @@ class SpeakEngineManager(EngineManagerProtocol):
             return
         session = self._session = _Session()
         self._on_status(t("speak.status.connecting"))
+        # Open the mic now; audio buffers in the session queue until the
+        # WebSocket is up, so no speech is lost while connecting.
+        self._on_open_mic()
         threading.Thread(target=self._run, args=(session, self._language), daemon=True).start()
 
     def open_mic_stream(self, device: int | None = None) -> None:
@@ -82,18 +103,28 @@ class SpeakEngineManager(EngineManagerProtocol):
             return
 
         def callback(indata: np.ndarray, frames: int, time_info, status) -> None:
-            if session.finished.is_set() or session.fault is not None or self._closed:
+            if self._closed or session.deadline is not None:
                 return
             if self.mic_gain == 1.0:
                 audio = indata.astype("<i2", copy=False)
             else:
                 audio = (indata.astype(np.float32) * self.mic_gain).clip(-32768, 32767).astype("<i2")
+            pcm = audio.tobytes()
+            session.chunks.append(pcm)  # full recording, for the WAV fallback
+            if session.finished.is_set() or session.fault is not None:
+                return
             try:
-                session.audio.put_nowait(audio.tobytes())
+                session.audio.put_nowait(pcm)
             except queue.Full:
-                session.fault = "speak.error.backlog"
+                # A stalled connection must not kill the session: drop the
+                # oldest queued chunk and keep going.
+                with suppress(queue.Empty):
+                    session.audio.get_nowait()
+                with suppress(queue.Full):
+                    session.audio.put_nowait(pcm)
+                session.dropped += 1
             session.wake_sender()
-            if session.fault is None and self.audio_sink is not None:
+            if self.audio_sink is not None:
                 self.audio_sink(audio)
 
         try:
@@ -137,21 +168,36 @@ class SpeakEngineManager(EngineManagerProtocol):
 
     def _run(self, session: _Session, language: str) -> None:
         error = None
+        key = ""
         try:
             key = load_api_key() if self._connection.has_key and not self._closed else ""
             asyncio.run(self._stream_session(session, language, key))
         except asyncio.CancelledError:
             return  # app closed or manager replaced
+        except _StreamBroken:
+            pass  # stalled send — recovered via the WAV fallback below
         except Exception as exc:
             error = error_message(exc)
         finally:
             session.finished.set()
-        if not self._closed:
-            committed = " ".join(session.segments)
-            if error is None:
-                self._on_finalise(committed)
+        if self._closed:
+            return
+        committed = " ".join(session.segments)
+        if session.chunks and session.fault is None and (error is not None or session.stream_broken):
+            # The stream failed mid-recording: recover the whole recording via
+            # the non-streaming endpoint (same fallback as the speak web example).
+            try:
+                text = post_stt_wav(self._connection, language, key, wav_bytes(b"".join(list(session.chunks))))
+            except Exception as exc:
+                error = error or error_message(exc)
             else:
-                self._on_session_error(committed, error)
+                if text:
+                    committed = text  # full re-transcription supersedes partial finals
+                    error = None
+        if error is None:
+            self._on_finalise(committed)
+        else:
+            self._on_session_error(committed, error)
 
     async def _stream_session(self, session: _Session, language: str, key: str) -> None:
         wake = asyncio.Event()
@@ -159,8 +205,6 @@ class SpeakEngineManager(EngineManagerProtocol):
         if self._closed or session.deadline is not None:
             return
         async with connect_speak(self._connection, language, key) as websocket:
-            if session.deadline is None:
-                self._on_open_mic()
             tasks = [asyncio.create_task(self._send(websocket, session, wake)),
                      asyncio.create_task(self._receive(websocket, session))]
             try:
@@ -182,7 +226,8 @@ class SpeakEngineManager(EngineManagerProtocol):
             deadline = session.deadline
             timeout = OPEN_TIMEOUT if deadline is None else min(OPEN_TIMEOUT, deadline - time.monotonic())
             if timeout <= 0:
-                raise SpeakError("speak.error.final_timeout")
+                session.stream_broken = True
+                raise _StreamBroken
             try:
                 audio = session.audio.get_nowait()
             except queue.Empty:
@@ -195,10 +240,14 @@ class SpeakEngineManager(EngineManagerProtocol):
                 async with asyncio.timeout(timeout):
                     await websocket.send(audio)
             except TimeoutError:
-                raise SpeakError("speak.error.final_timeout" if session.deadline else "speak.error.timeout") from None
+                # A stalled send must not kill the session — the recording is
+                # recovered via the WAV fallback once this task group ends.
+                session.stream_broken = True
+                raise _StreamBroken from None
             if session.end_sent:
                 # The receiver finishes this task group when it sees `done`.
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
+                session.stream_broken = True
                 raise SpeakError("speak.error.final_timeout")
 
     async def _receive(self, websocket, session: _Session) -> None:

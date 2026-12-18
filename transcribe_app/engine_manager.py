@@ -107,6 +107,15 @@ class EngineManager(EngineManagerProtocol):
         self._started:      bool                             = False
         self._flush_future: "asyncio.Future | None"          = None
 
+        # Audio chunks waiting for the event loop.  While one process_audio()
+        # call is in flight, further chunks are coalesced into _pending_audio
+        # instead of piling up as individual coroutines — the backlog stays
+        # bounded and no audio is ever dropped (dropped fragments make
+        # Whisper mishear or repeat words).
+        self._audio_lock      = threading.Lock()
+        self._pending_audio:   list[bytes] = []
+        self._audio_in_flight = False
+
         # mic_gain is written by the UI thread and read by the sounddevice callback
         # thread.  CPython's GIL makes float reads/writes atomic in practice, but
         # treat it as a best-effort control knob, not a hard synchronisation point.
@@ -200,11 +209,47 @@ class EngineManager(EngineManagerProtocol):
             self._stream.stop()   # type: ignore[union-attr]
             self._stream.close()  # type: ignore[union-attr]
             self._stream = None
+        # The stream is stopped, so no new callbacks arrive: send any coalesced
+        # chunks still waiting before the flush sentinel, preserving order.
+        with self._audio_lock:
+            pending = b"".join(self._pending_audio) if self._pending_audio else None
+            del self._pending_audio[:]
+        if (
+            pending is not None
+            and self._async_engine is not None
+            and self._async_engine.processor is not None
+        ):
+            asyncio.run_coroutine_threadsafe(
+                self._async_engine.processor.process_audio(pending),  # type: ignore[union-attr]
+                self._loop,  # type: ignore[arg-type]
+            )
         if self._async_engine is not None and self._async_engine.processor is not None:
             self._flush_future = asyncio.run_coroutine_threadsafe(
                 self._async_engine.processor.process_audio(None),  # type: ignore[union-attr]
                 self._loop,  # type: ignore[arg-type]
             )
+
+    def _queue_audio(self, processor: object, loop: asyncio.AbstractEventLoop, data: bytes) -> None:
+        """Send one audio chunk to the engine, coalescing while one is in flight."""
+        with self._audio_lock:
+            if self._audio_in_flight:
+                self._pending_audio.append(data)
+                return
+            self._audio_in_flight = True
+        self._schedule_audio(processor, loop, data)
+
+    def _schedule_audio(self, processor: object, loop: asyncio.AbstractEventLoop, data: bytes) -> None:
+        future = asyncio.run_coroutine_threadsafe(processor.process_audio(data), loop)  # type: ignore[union-attr]
+
+        def _done(_fut: object) -> None:
+            with self._audio_lock:
+                self._audio_in_flight = False
+                batch = b"".join(self._pending_audio) if self._pending_audio else None
+                del self._pending_audio[:]
+            if batch is not None:
+                self._queue_audio(processor, loop, batch)
+
+        future.add_done_callback(_done)
 
     # ── Audio stream ──────────────────────────────────────────────────────────
 
@@ -224,7 +269,7 @@ class EngineManager(EngineManagerProtocol):
             if gain != 1.0:
                 samples = (samples * gain).clip(-1.0, 1.0)
             audio = (samples * 32767).astype("int16")
-            asyncio.run_coroutine_threadsafe(processor.process_audio(audio.tobytes()), loop)  # type: ignore[union-attr]
+            self._queue_audio(processor, loop, audio.tobytes())
             if self.audio_sink is not None:
                 self.audio_sink(audio)
 

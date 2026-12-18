@@ -104,6 +104,12 @@ class TestReset:
         engine.reset()
         assert engine.result_queue.empty()
 
+    def test_drains_partial_queue(self):
+        engine = _make_engine()
+        engine.partial_queue.put_nowait("stale partial")
+        engine.reset()
+        assert engine.partial_queue.empty()
+
     def test_resets_last_voice_to_now(self):
         engine = _make_engine()
         engine.last_voice = 0.0
@@ -195,6 +201,53 @@ class TestEmit:
         engine.result_queue.put_nowait("existing")
         # Should log a warning but not raise
         engine._emit("overflow")
+
+
+# ── live partials ─────────────────────────────────────────────────────────────
+
+class TestPartials:
+    def test_emit_partial_goes_to_partial_queue_in_queue_mode(self):
+        engine = _make_engine(output_mode="queue")
+        engine._emit_partial("in progress")
+        assert engine.partial_queue.get_nowait() == "in progress"
+        assert engine.result_queue.empty()  # never committed
+
+    def test_emit_partial_ignored_in_other_modes(self):
+        engine = _make_engine(output_mode="stream")
+        engine._emit_partial("in progress")  # must not raise or write
+        assert engine.partial_queue.empty()
+
+    def test_emit_partial_drops_when_queue_full(self):
+        engine = _make_engine(output_mode="queue", queue_size=1)
+        engine.partial_queue.put_nowait("existing")
+        engine._emit_partial("overflow")  # must not raise
+        assert engine.partial_queue.get_nowait() == "existing"
+
+    def test_transcribe_partial_emits_text(self):
+        engine = _make_engine(output_mode="queue")
+        seg = _make_segment("Hallo")
+        engine.model.transcribe.return_value = (iter([seg]), MagicMock())
+        engine.loop = asyncio.new_event_loop()
+        try:
+            engine.loop.run_until_complete(
+                engine.transcribe_partial(np.zeros(1600, dtype=np.int16))
+            )
+        finally:
+            engine.loop.close()
+        assert engine.partial_queue.get_nowait() == "Hallo"
+
+    def test_dispatch_partial_snapshots_buffer(self):
+        engine = _make_engine(output_mode="queue")
+        engine.buffer = [np.zeros(480, dtype=np.int16), np.ones(480, dtype=np.int16)]
+        engine.loop = asyncio.new_event_loop()
+        engine.model.transcribe.return_value = (iter([]), MagicMock())
+        with patch("asyncio.run_coroutine_threadsafe") as mock_rct:
+            engine._dispatch_partial()
+            mock_rct.assert_called_once()
+            mock_rct.call_args.args[0].close()  # never awaited in this test
+        engine.loop.close()
+        engine.buffer.append(np.zeros(480, dtype=np.int16))
+        assert len(engine.buffer) == 3  # buffer untouched by the snapshot
 
 
 # ── transcribe_internal() ──────────────────────────────────────────────────────
