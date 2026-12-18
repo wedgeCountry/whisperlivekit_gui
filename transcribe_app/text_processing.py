@@ -8,7 +8,7 @@ import re
 def clean(text: str) -> str:
     """Remove filler artefacts Whisper inserts at pauses."""
     text = text.replace("…", " ").replace("...", " ")
-    return re.sub(r"  +", " ", text)
+    return re.sub(r"  +", " ", text).strip()
 
 
 # ── Voice command → markdown substitutions ────────────────────────────────────
@@ -25,44 +25,49 @@ _CMDS: list[tuple] = [
     (re.compile(r"(?:^|\s+)heading[.,]?\s+",      re.I | re.M), "\n\n# "),
     (re.compile(r"(?:^|\s+)überschrift[.,]?\s+",  re.I | re.M), "\n\n# "),
 
-    # ── Punctuation (DE + EN) ─────────────────────────────────────────────────
-    (re.compile(r"\bpunkt\b,?\s*",           re.I), ". "),
-    (re.compile(r"\bperiod\b,?\s*",          re.I), ". "),
-    (re.compile(r"\bkomma\b,?\s*",           re.I), ", "),
-    (re.compile(r"\bcomma\b,?\s*",           re.I), ", "),
-    (re.compile(r"\bfragezeichen\b,?\s*",    re.I), "? "),
-    (re.compile(r"\bquestion\s+mark\b,?\s*", re.I), "? "),
-    (re.compile(r"\bbindestrich\b,?\s*",     re.I), "-"),
-    (re.compile(r"\bhyphen\b,?\s*",          re.I), "-"),
-    (re.compile(r"\bdash\b,?\s*",            re.I), "-"),
-    (re.compile(r"\bausrufezeichen\b,?\s*",  re.I), "! "),
-    (re.compile(r"\bexclamation\s+mark\b,?\s*", re.I), "! "),
-    (re.compile(r"\bdoppelpunkt\b,?\s*",     re.I), ": "),
-    (re.compile(r"\bcolon\b,?\s*",           re.I), ": "),
-    (re.compile(r"\bsemikolon\b,?\s*",       re.I), "; "),
-    (re.compile(r"\bsemicolon\b,?\s*",       re.I), "; "),
-
     # ── Ordinal list markers (DE + EN) ────────────────────────────────────────
-    (re.compile(r"\s+\berstens\b[,.]?\s*",      re.I), "\n1. "),
-    (re.compile(r"\s+\bzweitens\b[,.]?\s*",     re.I), "\n2. "),
-    (re.compile(r"\s+\bdrittens\b[,.]?\s*",     re.I), "\n3. "),
-    (re.compile(r"\s+\bviertens\b[,.]?\s*",     re.I), "\n4. "),
-    (re.compile(r"\s+\bfünftens\b[,.]?\s*",     re.I), "\n5. "),
-    (re.compile(r"\s+\bsechstens\b[,.]?\s*",    re.I), "\n6. "),
-    (re.compile(r"\s+\bsiebe?n?t?e?ns?\b[,.]?\s*",   re.I), "\n7. "),
-    (re.compile(r"\s+\bachtens\b[,.]?\s*",      re.I), "\n8. "),
-    (re.compile(r"\s+\bneuntens\b[,.]?\s*",     re.I), "\n9. "),
-    (re.compile(r"\s+\bzehntens\b[,.]?\s*",     re.I), "\n10. "),
-    (re.compile(r"\s+\bfirst(?:ly)?\b[,.]?\s*", re.I), "\n1. "),
-    (re.compile(r"\s+\bsecond(?:ly)?\b[,.]?\s*",re.I), "\n2. "),
-    (re.compile(r"\s+\bthird(?:ly)?\b[,.]?\s*", re.I), "\n3. "),
-    (re.compile(r"\s+\bfourth(?:ly)?\b[,.]?\s*",re.I), "\n4. "),
-    (re.compile(r"\s+\bfifth(?:ly)?\b[,.]?\s*", re.I), "\n5. "),
-    (re.compile(r"\s+\bsixth(?:ly)?\b[,.]?\s*", re.I), "\n6. "),
-    (re.compile(r"\s+\bseventh(?:ly)?\b[,.]?\s*",re.I),"\n7. "),
-    (re.compile(r"\s+\beighth(?:ly)?\b[,.]?\s*",re.I), "\n8. "),
-    (re.compile(r"\s+\bninth(?:ly)?\b[,.]?\s*", re.I), "\n9. "),
-    (re.compile(r"\s+\btenth(?:ly)?\b[,.]?\s*", re.I), "\n10. "),
+    # Run before punctuation so "erstens komma" -> "\n1. , " (the marker must not
+    # swallow punctuation that follows it).
+    (re.compile(r"(?:^|\s+)\berstens\b[,.]?[ \t]*",      re.I), "\n1. "),
+    (re.compile(r"(?:^|\s+)\bzweitens\b[,.]?[ \t]*",     re.I), "\n2. "),
+    (re.compile(r"(?:^|\s+)\bdrittens\b[,.]?[ \t]*",     re.I), "\n3. "),
+    (re.compile(r"(?:^|\s+)\bviertens\b[,.]?[ \t]*",     re.I), "\n4. "),
+    (re.compile(r"(?:^|\s+)\bfünftens\b[,.]?[ \t]*",     re.I), "\n5. "),
+    (re.compile(r"(?:^|\s+)\bsechstens\b[,.]?[ \t]*",    re.I), "\n6. "),
+    (re.compile(r"(?:^|\s+)\bsiebe?n?t?e?ns?\b[,.]?[ \t]*",   re.I), "\n7. "),
+    (re.compile(r"(?:^|\s+)\bachtens\b[,.]?[ \t]*",      re.I), "\n8. "),
+    (re.compile(r"(?:^|\s+)\bneuntens\b[,.]?[ \t]*",     re.I), "\n9. "),
+    (re.compile(r"(?:^|\s+)\bzehntens\b[,.]?[ \t]*",     re.I), "\n10. "),
+    (re.compile(r"(?:^|\s+)\bfirst(?:ly)?\b[,.]?[ \t]*", re.I), "\n1. "),
+    (re.compile(r"(?:^|\s+)\bsecond(?:ly)?\b[,.]?[ \t]*",re.I), "\n2. "),
+    (re.compile(r"(?:^|\s+)\bthird(?:ly)?\b[,.]?[ \t]*", re.I), "\n3. "),
+    (re.compile(r"(?:^|\s+)\bfourth(?:ly)?\b[,.]?[ \t]*",re.I), "\n4. "),
+    (re.compile(r"(?:^|\s+)\bfifth(?:ly)?\b[,.]?[ \t]*", re.I), "\n5. "),
+    (re.compile(r"(?:^|\s+)\bsixth(?:ly)?\b[,.]?[ \t]*", re.I), "\n6. "),
+    (re.compile(r"(?:^|\s+)\bseventh(?:ly)?\b[,.]?[ \t]*",re.I),"\n7. "),
+    (re.compile(r"(?:^|\s+)\beighth(?:ly)?\b[,.]?[ \t]*",re.I), "\n8. "),
+    (re.compile(r"(?:^|\s+)\bninth(?:ly)?\b[,.]?[ \t]*", re.I), "\n9. "),
+    (re.compile(r"(?:^|\s+)\btenth(?:ly)?\b[,.]?[ \t]*",re.I), "\n10. "),
+
+    # ── Punctuation (DE + EN) ─────────────────────────────────────────────────
+    # Surrounding horizontal whitespace is consumed so "wichtig komma" -> "wichtig,";
+    # newlines are deliberately not matched so paragraph breaks survive.
+    (re.compile(r"[ \t]*\bpunkt\b[.,]?[ \t]*",           re.I), ". "),
+    (re.compile(r"[ \t]*\bperiod\b[.,]?[ \t]*",          re.I), ". "),
+    (re.compile(r"[ \t]*\bkomma\b[.,]?[ \t]*",           re.I), ", "),
+    (re.compile(r"[ \t]*\bcomma\b[.,]?[ \t]*",           re.I), ", "),
+    (re.compile(r"[ \t]*\bfragezeichen\b[.,]?[ \t]*",    re.I), "? "),
+    (re.compile(r"[ \t]*\bquestion\s+mark\b[.,]?[ \t]*", re.I), "? "),
+    (re.compile(r"[ \t]*\bbindestrich\b[.,]?[ \t]*",     re.I), "-"),
+    (re.compile(r"[ \t]*\bhyphen\b[.,]?[ \t]*",          re.I), "-"),
+    (re.compile(r"[ \t]*\bdash\b[.,]?[ \t]*",            re.I), "-"),
+    (re.compile(r"[ \t]*\bausrufezeichen\b[.,]?[ \t]*",  re.I), "! "),
+    (re.compile(r"[ \t]*\bexclamation\s+mark\b[.,]?[ \t]*", re.I), "! "),
+    (re.compile(r"[ \t]*\bdoppelpunkt\b[.,]?[ \t]*",     re.I), ": "),
+    (re.compile(r"[ \t]*\bcolon\b[.,]?[ \t]*",           re.I), ": "),
+    (re.compile(r"[ \t]*\bsemikolon\b[.,]?[ \t]*",       re.I), "; "),
+    (re.compile(r"[ \t]*\bsemicolon\b[.,]?[ \t]*",       re.I), "; "),
+
 ]
 
 

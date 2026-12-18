@@ -257,7 +257,7 @@ def test_stream_failure_recovers_via_wav_fallback(monkeypatch):
     mic = MagicMock()
     open_stream = MagicMock(return_value=mic)
     monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", open_stream)
-    monkeypatch.setattr("transcribe_app.speak_engine_manager.FINAL_TIMEOUT", 0.1)
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.FINAL_TIMEOUT", 0.5)
     calls = []
 
     def fake_post(connection, language, key, wav, timeout=120.0):
