@@ -247,7 +247,7 @@ def test_backlog_drops_oldest_chunk_instead_of_faulting(monkeypatch):
         assert session.fault is None
         assert session.dropped == 3
         assert session.audio.qsize() == 2
-        assert len(session.chunks) == 5  # nothing is lost for the WAV fallback
+        assert len(session.chunks) == 10  # 5 chunks × 2 bytes each — nothing lost for the WAV fallback
     finally:
         manager.shutdown()
 

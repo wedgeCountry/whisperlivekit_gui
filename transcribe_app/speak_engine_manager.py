@@ -34,6 +34,13 @@ from transcribe_app.speak_connection import (
 # session limit); on overflow the oldest chunk is dropped, never a fault.
 AUDIO_QUEUE_MAX = 1000
 
+# Cap on the full-recording buffer kept for the WAV fallback. At 32 KB/s
+# (16 kHz int16 mono), 512 MB ≈ 4.4 hours of audio. When exceeded, the oldest
+# bytes are dropped (FIFO) in blocks to avoid per-chunk memmove costs. Live
+# transcription is unaffected — only the WAV fallback loses ancient audio.
+MAX_CHUNKS_BYTES = 512 * 1024 * 1024
+_CHUNKS_TRIM_TARGET = int(MAX_CHUNKS_BYTES * 0.9)  # trim down to 90% when over cap
+
 
 class _StreamBroken(Exception):
     """Internal: a send stalled; the session is recovered via the WAV fallback."""
@@ -60,7 +67,8 @@ def _append_labeled(segments: list[str], text: str, speaker: str | None) -> None
 @dataclass
 class _Session:
     audio: queue.Queue[bytes] = field(default_factory=lambda: queue.Queue(maxsize=AUDIO_QUEUE_MAX))
-    chunks: list[bytes] = field(default_factory=list)  # full recording, kept for the WAV fallback
+    chunks: bytearray = field(default_factory=bytearray)  # full recording, for the WAV fallback
+    chunks_dropped: int = 0  # bytes dropped from the front due to MAX_CHUNKS_BYTES cap
     stream_broken: bool = False
     dropped: int = 0
     finished: threading.Event = field(default_factory=threading.Event)
@@ -144,9 +152,21 @@ class SpeakEngineManager(EngineManagerProtocol):
             pcm = audio.tobytes()
             _chunk_count[0] += 1
             if _chunk_count[0] % 50 == 0:
-                _log.debug("mic callback: %d chunks captured, queue_size=%d, dropped=%d",
-                           _chunk_count[0], session.audio.qsize(), session.dropped)
-            session.chunks.append(pcm)  # full recording, for the WAV fallback
+                _log.debug("mic callback: %d chunks captured, queue_size=%d, dropped=%d, chunks_bytes=%d",
+                           _chunk_count[0], session.audio.qsize(), session.dropped, len(session.chunks))
+            session.chunks.extend(pcm)  # full recording, for the WAV fallback
+            if len(session.chunks) > MAX_CHUNKS_BYTES:
+                # FIFO truncation: drop oldest bytes. Trim down to 90% of the
+                # cap in one block rather than per-chunk, so the memmove cost
+                # is paid once per ~10% of cap instead of on every callback.
+                excess = len(session.chunks) - _CHUNKS_TRIM_TARGET
+                del session.chunks[:excess]
+                session.chunks_dropped += excess
+                _log.warning(
+                    "mic callback: chunks cap exceeded — dropped %d oldest bytes "
+                    "(total dropped=%d, remaining=%d bytes)",
+                    excess, session.chunks_dropped, len(session.chunks),
+                )
             if session.finished.is_set() or session.fault is not None:
                 return
             try:
@@ -223,23 +243,25 @@ class SpeakEngineManager(EngineManagerProtocol):
             _log.debug("_run: cancelled")
             return  # app closed or manager replaced
         except _StreamBroken:
-            _log.warning("_run: stream broken — will attempt WAV fallback (%d chunks captured)", len(session.chunks))
+            _log.warning("_run: stream broken — will attempt WAV fallback (%d bytes captured, %d dropped)",
+                         len(session.chunks), session.chunks_dropped)
         except Exception as exc:
             _log.error("_run: session failed", exc_info=True)
             error = error_message(exc)
         finally:
             session.finished.set()
-            _log.debug("_run: session finished (error=%s, stream_broken=%s, fault=%s, chunks=%d, dropped=%d)",
-                       error, session.stream_broken, session.fault, len(session.chunks), session.dropped)
+            _log.debug("_run: session finished (error=%s, stream_broken=%s, fault=%s, chunks_bytes=%d, chunks_dropped=%d, dropped=%d)",
+                       error, session.stream_broken, session.fault, len(session.chunks), session.chunks_dropped, session.dropped)
         if self._closed:
             return
         committed = " ".join(session.segments).replace(" \n", "\n")
         if session.chunks and session.fault is None and (error is not None or session.stream_broken):
             # The stream failed mid-recording: recover the whole recording via
             # the non-streaming endpoint (same fallback as the speak web example).
-            _log.info("_run: attempting WAV fallback recovery (%d chunks)", len(session.chunks))
+            _log.info("_run: attempting WAV fallback recovery (%d bytes, %d dropped from front)",
+                      len(session.chunks), session.chunks_dropped)
             try:
-                text = post_stt_wav(self._connection, language, key, wav_bytes(b"".join(list(session.chunks))), diarize=self._diarize)
+                text = post_stt_wav(self._connection, language, key, wav_bytes(bytes(session.chunks)), diarize=self._diarize)
             except Exception as exc:
                 _log.error("_run: WAV fallback failed", exc_info=True)
                 error = error or error_message(exc)
