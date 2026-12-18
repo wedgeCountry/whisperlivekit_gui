@@ -286,8 +286,11 @@ def test_stream_failure_recovers_via_wav_fallback(monkeypatch):
                 manager.open_mic_stream()
                 callback = open_stream.call_args.args[0]
                 callback(np.array([[1000]], dtype=np.int16), 1, None, None)
-                manager.stop_session()
+                # Wait until the stream is confirmed live before stopping:
+                # stopping before the worker connected would make the session
+                # return immediately (deadline already set) - a real race.
                 assert await _next(events) == ("update", "Keep this", "")
+                manager.stop_session()
                 assert await _next(events) == ("finalise", "Recovered text")
                 assert events.empty()
             finally:
