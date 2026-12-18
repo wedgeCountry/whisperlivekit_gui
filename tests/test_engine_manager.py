@@ -117,6 +117,33 @@ class TestAudioCallback:
         with patch("asyncio.run_coroutine_threadsafe"):
             cb(indata, 480, None, None)
 
+    def test_coalesces_chunks_while_one_is_in_flight(self):
+        """A second chunk arriving before the first finishes is buffered, not dropped."""
+        manager = _make_manager()
+        cb, processor, loop = self._make_callback(manager)
+        indata = np.ones((480, 1), dtype=np.int16) * 100
+        with patch("asyncio.run_coroutine_threadsafe") as mock_rct:
+            future = MagicMock()
+            mock_rct.return_value = future
+            cb(indata, 480, None, None)
+            cb(indata, 480, None, None)
+            assert mock_rct.call_count == 1          # second chunk coalesced
+            assert len(manager._pending_audio) == 1
+            # simulate the in-flight coroutine finishing
+            done_cb = future.add_done_callback.call_args.args[0]
+            done_cb(future)
+            assert mock_rct.call_count == 2          # coalesced batch dispatched
+            calls = processor.process_audio.call_args_list
+            sent_bytes = sum(len(c.args[0]) for c in calls)
+            assert sent_bytes == 2 * 480 * 2        # both chunks sent, nothing dropped
+            assert manager._pending_audio == []
+            assert manager._audio_in_flight is True  # the coalesced batch is now in flight
+            # when that batch finishes with nothing pending, the flag clears
+            done_cb2 = future.add_done_callback.call_args_list[-1].args[0]
+            done_cb2(future)
+            assert manager._audio_in_flight is False
+            assert mock_rct.call_count == 2          # nothing new was dispatched
+
 
 # ── open_mic_stream() ─────────────────────────────────────────────────────────
 
@@ -278,6 +305,25 @@ class TestStopSession:
         manager._async_engine.processor = None
         manager._loop = _fake_loop()
         manager.stop_session()  # should not raise
+
+    def test_flushes_pending_audio_before_none_sentinel(self):
+        """Coalesced chunks still waiting at stop must reach the engine before process_audio(None)."""
+        manager = _make_manager()
+        manager._stream = None
+        manager._async_engine = MagicMock()
+        manager._async_engine.processor = MagicMock()
+        manager._loop = _fake_loop()
+        manager._pending_audio = [b"aaa", b"bbb"]
+        manager._audio_in_flight = True
+
+        with patch("asyncio.run_coroutine_threadsafe") as mock_rct:
+            manager.stop_session()
+
+        sent = [c.args[0] for c in manager._async_engine.processor.process_audio.call_args_list]
+        assert len(sent) == 2
+        assert sent[0] == b"aaabbb"       # coalesced backlog first
+        assert sent[1] is None             # flush sentinel last
+        assert manager._pending_audio == []
 
 
 # ── whisper_asr property ──────────────────────────────────────────────────────

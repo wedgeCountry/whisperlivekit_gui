@@ -177,14 +177,24 @@ class AlternativeEngineManager(EngineManagerProtocol):
             self._engine.audio_sink = None
 
     def _poll_results(self) -> None:
-        """Forward completed segments to on_update; call on_finalise on exit."""
+        """Forward completed segments and live partials to on_update; call on_finalise on exit."""
         while not self._poll_stop.is_set():
             try:
                 text = self._engine.result_queue.get(timeout=0.2)
                 self._accumulated = f"{self._accumulated} {text}".strip()
                 self._on_update(self._accumulated, "")
-            except Empty:
                 continue
+            except Empty:
+                pass
+            # Live preview of the in-progress segment — shown as the provisional
+            # buffer, never accumulated into the committed text.
+            partial_q = getattr(self._engine, "partial_queue", None)
+            if partial_q is not None:
+                try:
+                    partial = partial_q.get_nowait()
+                    self._on_update(self._accumulated, partial)
+                except Empty:
+                    pass
 
         # Wait for the worker to finish its final synchronous flush so that the
         # last spoken segment (still in the buffer when Stop was pressed) is

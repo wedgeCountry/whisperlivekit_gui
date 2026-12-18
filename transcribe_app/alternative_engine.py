@@ -39,6 +39,10 @@ class Config:
     # Speech segmentation
     silence_limit: float = 1.0  # seconds of silence before flush
 
+    # Live preview: transcribe the in-progress buffer this often and emit a
+    # partial result (same cadence as the Speak server's partial_every_ms).
+    partial_every: float = 2.0
+
     # Buffer behavior
     max_buffer_seconds: float = 30.0  # safety cap
     min_buffer_chunks: int = 5        # avoid tiny transcriptions
@@ -99,6 +103,9 @@ class SpeechToTextEngine:
 
         # result queue — populated only in "queue" output mode
         self.result_queue: Queue = Queue()
+        # provisional in-progress transcriptions (queue mode only), never committed
+        self.partial_queue: Queue = Queue()
+        self.last_partial = time.time()
 
         # resolved output stream for "stream" mode
         self._output_stream = cfg.output_stream if cfg.output_stream is not None else sys.stdout
@@ -141,8 +148,9 @@ class SpeechToTextEngine:
         self.flush_done.clear()
         self.buffer.clear()
         self.last_voice = time.time()
+        self.last_partial = time.time()
         self.session_id = 0
-        for q in (self.audio_q, self.result_queue):
+        for q in (self.audio_q, self.result_queue, self.partial_queue):
             while True:
                 try:
                     q.get_nowait()
@@ -200,6 +208,13 @@ class SpeechToTextEngine:
             if speech:
                 self.buffer.append(frame)
                 self.last_voice = now
+                # Live preview: periodically transcribe the in-progress buffer.
+                if (
+                    len(self.buffer) >= self.cfg.min_buffer_chunks
+                    and now - self.last_partial >= self.cfg.partial_every
+                ):
+                    self.last_partial = now
+                    self._dispatch_partial()
                 continue
 
             # silence detection
@@ -281,6 +296,32 @@ class SpeechToTextEngine:
                     self._emit(text)
             except Exception:
                 log.warning("Synchronous flush fallback transcription failed", exc_info=True)
+
+    # -------------------------
+    # LIVE PARTIALS
+    # -------------------------
+    def _dispatch_partial(self) -> None:
+        """Schedule a provisional transcription of the current buffer (worker thread)."""
+        if not self.buffer:
+            return
+        audio = np.concatenate(list(self.buffer))  # snapshot; buffer keeps growing
+        try:
+            asyncio.run_coroutine_threadsafe(self.transcribe_partial(audio), self.loop)
+        except RuntimeError:
+            pass  # loop is shutting down — the final flush still covers this audio
+
+    async def transcribe_partial(self, audio: np.ndarray):
+        text = self.transcribe_internal(audio.astype(np.float32) / 32768.0)
+        if text.strip():
+            self._emit_partial(text)
+
+    def _emit_partial(self, text: str) -> None:
+        """Provisional text goes to a separate queue so it is never committed."""
+        if self.cfg.output_mode == "queue":
+            try:
+                self.partial_queue.put_nowait(text)
+            except Full:
+                pass  # a newer partial will arrive soon anyway
 
     # -------------------------
     # ASYNC TRANSCRIPTION

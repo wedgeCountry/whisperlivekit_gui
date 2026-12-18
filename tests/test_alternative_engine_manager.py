@@ -23,6 +23,7 @@ def _make_fake_engine():
     engine = MagicMock()
     engine.stop_event  = Event()
     engine.result_queue = Queue()
+    engine.partial_queue = Queue()
     engine.audio_q     = Queue()
     engine.buffer      = []
     engine.last_voice  = time.time()
@@ -220,6 +221,23 @@ class TestPollResults:
         manager._engine = fake
         manager._poll_results()
         cbs["on_finalise"].assert_called_once_with("")
+
+    def test_partial_forwarded_as_buffer_not_accumulated(self):
+        manager, cbs, fake, _ = _make_manager()
+        fake.result_queue.put("Hello")
+        fake.partial_queue.put("wor")
+        manager._engine = fake
+        manager._poll_stop.clear()
+        t = threading.Thread(target=manager._poll_results, daemon=True)
+        t.start()
+        time.sleep(0.1)
+        manager._poll_stop.set()
+        t.join(timeout=1.0)
+        updates = [c.args for c in cbs["on_update"].call_args_list]
+        assert ("Hello", "") in updates            # final committed, buffer cleared
+        assert any(u[0] == "Hello" and u[1] == "wor" for u in updates)  # live partial
+        assert manager._accumulated == "Hello"      # partial never committed
+        assert cbs["on_finalise"].call_args[0][0] == "Hello"
 
 
 # ── reload() ──────────────────────────────────────────────────────────────────
