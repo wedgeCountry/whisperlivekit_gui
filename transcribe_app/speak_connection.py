@@ -201,16 +201,35 @@ def wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
 
 
 def format_labeled_segments(segments: list) -> str:
-    """Render diarized batch segments as bold-labeled transcript text."""
-    parts = []
+    """Render diarized batch segments as bold-labeled transcript text.
+
+    Consecutive segments of the same speaker are merged into one labeled block;
+    a speaker change starts a new line.
+    """
+    out = ""
+    last_speaker: str | None = None
     for seg in segments:
         if not isinstance(seg, dict):
             continue
         text = seg.get("text")
         speaker = seg.get("speaker")
-        if isinstance(text, str) and text.strip():
-            parts.append(f"**{speaker}:** {text.strip()}" if isinstance(speaker, str) and speaker else text.strip())
-    return " ".join(parts)
+        if not (isinstance(text, str) and text.strip()):
+            continue
+        text = text.strip()
+        if isinstance(speaker, str) and speaker:
+            if speaker == last_speaker and out:
+                out += " " + text
+            else:
+                if out:
+                    out += "\n"
+                out += f"**{speaker}:** {text}"
+            last_speaker = speaker
+        else:
+            if out:
+                out += " "
+            out += text
+            last_speaker = None
+    return out
 
 
 def post_stt_wav(connection: SpeakConnection, language: str, api_key: str, wav: bytes, timeout: float = 120.0, diarize: bool = False) -> str:
