@@ -262,13 +262,9 @@ class SpeakEngineManager(EngineManagerProtocol):
             if kind == "speakers":
                 continue  # session summary; labels are already on the final events
             text = event["text"].strip()
-            speaker = event.get("speaker")
             if kind == "final":
                 if text:
+                    speaker = event.get("speaker")
                     session.segments.append(f"**{speaker}:** {text}" if speaker else text)
                 text = ""
-            elif speaker and text:
-                # live preview of the in-progress segment, incl. the first
-                # speaker who is labeled from the first partial on
-                text = f"**{speaker}:** {text}"
             self._on_update(" ".join(session.segments), text)

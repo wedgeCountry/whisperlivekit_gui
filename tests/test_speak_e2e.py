@@ -209,23 +209,17 @@ def test_e2e_gui_manager_against_real_speak_server(speak_server, monkeypatch):
         manager.stop_session()
         # drain until finalise
         final = None
-        updates = []
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             kind, *rest = _next(events)
-            if kind == "update":
-                updates.append(rest)
-            elif kind == "finalise":
+            if kind == "finalise":
                 final = rest[0]
                 break
-            elif kind == "error":
+            if kind == "error":
                 pytest.fail(f"session error: {rest}")
         assert final is not None, "no finalise event received"
     finally:
         manager.shutdown()
-
-    # the first speaker is labeled live, from the first partial on
-    assert any(buffer.startswith("**Speaker 1:**") for _committed, buffer in updates), updates
 
     labels = [p for p in final.split("**") if p.startswith("Speaker")]
     assert labels == ["Speaker 1:", "Speaker 2:", "Speaker 1:", "Speaker 2:"], final
