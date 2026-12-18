@@ -62,7 +62,7 @@ class SpeakEngineManager(EngineManagerProtocol):
         self, on_status: Callable[[str], None], on_ready: Callable[[bool], None],
         on_update: Callable[[str, str], None], on_finalise: Callable[[str], None],
         on_open_mic: Callable[[], None], *, connection: SpeakConnection,
-        on_session_error: Callable[[str, str], None],
+        on_session_error: Callable[[str, str], None], diarize: bool = False,
     ) -> None:
         self._on_status = on_status
         self._on_ready = on_ready
@@ -71,6 +71,7 @@ class SpeakEngineManager(EngineManagerProtocol):
         self._on_open_mic = on_open_mic
         self._on_session_error = on_session_error
         self._connection = connection
+        self._diarize = diarize
         self._language = "en"
         self._session: _Session | None = None
         self._stream = None  # Owned by Tk, never closed from PortAudio or the worker.
@@ -187,7 +188,7 @@ class SpeakEngineManager(EngineManagerProtocol):
             # The stream failed mid-recording: recover the whole recording via
             # the non-streaming endpoint (same fallback as the speak web example).
             try:
-                text = post_stt_wav(self._connection, language, key, wav_bytes(b"".join(list(session.chunks))))
+                text = post_stt_wav(self._connection, language, key, wav_bytes(b"".join(list(session.chunks))), diarize=self._diarize)
             except Exception as exc:
                 error = error or error_message(exc)
             else:
@@ -204,7 +205,7 @@ class SpeakEngineManager(EngineManagerProtocol):
         session.worker = (asyncio.get_running_loop(), asyncio.current_task(), wake)
         if self._closed or session.deadline is not None:
             return
-        async with connect_speak(self._connection, language, key) as websocket:
+        async with connect_speak(self._connection, language, key, self._diarize) as websocket:
             tasks = [asyncio.create_task(self._send(websocket, session, wake)),
                      asyncio.create_task(self._receive(websocket, session))]
             try:
@@ -258,9 +259,12 @@ class SpeakEngineManager(EngineManagerProtocol):
                 if not session.end_sent:
                     raise SpeakError("speak.error.disconnected")
                 return
+            if kind == "speakers":
+                continue  # session summary; labels are already on the final events
             text = event["text"].strip()
             if kind == "final":
                 if text:
-                    session.segments.append(text)
+                    speaker = event.get("speaker")
+                    session.segments.append(f"**{speaker}:** {text}" if speaker else text)
                 text = ""
             self._on_update(" ".join(session.segments), text)

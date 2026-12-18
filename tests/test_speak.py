@@ -18,8 +18,8 @@ from transcribe_app.engine_protocol import create_engine_manager
 from transcribe_app.i18n import t
 from transcribe_app.settings import Settings, load, save
 from transcribe_app.speak_connection import (
-    SpeakConnection, SpeakError, error_message, load_api_key, post_stt_wav, save_api_key,
-    test_connection as probe_connection, wav_bytes,
+    SpeakConnection, SpeakError, error_message, format_labeled_segments, load_api_key,
+    parse_event, post_stt_wav, save_api_key, test_connection as probe_connection, wav_bytes,
 )
 from transcribe_app.speak_engine_manager import _Session
 from transcribe_app.ui.main_window import TranscriptionApp
@@ -260,8 +260,8 @@ def test_stream_failure_recovers_via_wav_fallback(monkeypatch):
     monkeypatch.setattr("transcribe_app.speak_engine_manager.FINAL_TIMEOUT", 0.5)
     calls = []
 
-    def fake_post(connection, language, key, wav, timeout=120.0):
-        calls.append((language, wav))
+    def fake_post(connection, language, key, wav, timeout=120.0, diarize=False):
+        calls.append((language, wav, diarize))
         return "Recovered text"
 
     monkeypatch.setattr("transcribe_app.speak_engine_manager.post_stt_wav", fake_post)
@@ -295,8 +295,9 @@ def test_stream_failure_recovers_via_wav_fallback(monkeypatch):
 
     asyncio.run(run())
     assert len(calls) == 1
-    language, wav = calls[0]
+    language, wav, diarize = calls[0]
     assert language == "en"
+    assert diarize is False
     assert wav.startswith(b"RIFF") and wav.endswith(np.array([[1000]], dtype="<i2").tobytes())
 
 
@@ -356,3 +357,160 @@ def test_gui_recovers_from_remote_error():
     app._postprocess.assert_called_once()
     app.root.after_cancel.assert_called_once_with("pending status restore")
     app._status_var.set.assert_called_once_with("Server disconnected")
+
+
+def test_uri_diarize_param_is_opt_in():
+    conn = SpeakConnection("127.0.0.1", 8000)
+    assert conn.uri("en") == "ws://127.0.0.1:8000/v1/stt/stream?language=en"
+    assert conn.uri("de", diarize=True) == "ws://127.0.0.1:8000/v1/stt/stream?language=de&diarize=true"
+
+
+def test_parse_event_accepts_optional_speaker_fields():
+    ev = parse_event('{"type":"final","text":"Hallo","language":"de","speaker":"Speaker 1","speaker_new":true}')
+    assert ev["speaker"] == "Speaker 1" and ev["speaker_new"] is True
+    assert parse_event('{"type":"final","text":"Hallo","language":"de"}')["type"] == "final"
+    assert parse_event('{"type":"speakers","speakers":["Speaker 1","Speaker 2"]}')["speakers"] == ["Speaker 1", "Speaker 2"]
+    with pytest.raises(SpeakError):
+        parse_event('{"type":"final","text":"x","speaker":42}')
+    with pytest.raises(SpeakError):
+        parse_event('{"type":"final","text":"x","speaker_new":"yes"}')
+    with pytest.raises(SpeakError):
+        parse_event('{"type":"speakers","speakers":"Speaker 1"}')
+
+
+def test_format_labeled_segments():
+    segs = [
+        {"text": "Hallo", "speaker": "Speaker 1"},
+        {"text": "Welt", "speaker": "Speaker 2"},
+        {"text": "   "},
+        {"text": "unlabeled"},
+    ]
+    assert format_labeled_segments(segs) == "**Speaker 1:** Hallo **Speaker 2:** Welt unlabeled"
+    assert format_labeled_segments([]) == ""
+
+
+def test_settings_round_trip_speak_diarize(tmp_path):
+    path = tmp_path / "settings.json"
+    save(Settings(engine_type="speak", speak_diarize=True), path)
+    assert load(path).speak_diarize is True
+    save(Settings(), path)
+    assert load(path).speak_diarize is False
+
+
+def test_stream_diarize_labels_finals_and_passes_param(monkeypatch):
+    events = queue.Queue()
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", MagicMock())
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.load_api_key", lambda: "")
+    received = []
+
+    async def handler(ws):
+        received.append(ws.request.path)
+        await ws.send('{"type":"final","text":"Hallo","language":"en","speaker":"Speaker 1","speaker_new":true}')
+        await ws.send('{"type":"final","text":"Welt","language":"en","speaker":"Speaker 2","speaker_new":true}')
+        await ws.send('{"type":"speakers","speakers":["Speaker 1","Speaker 2"]}')
+        await ws.recv()  # end message
+        await ws.send('{"type":"done"}')
+
+    async def run():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            manager = create_engine_manager(
+                "speak", lambda msg: None, lambda ok: events.put(("ready", ok)),
+                lambda committed, partial: events.put(("update", committed, partial)),
+                lambda committed: events.put(("finalise", committed)),
+                lambda: events.put(("open_mic",)),
+                speak=SpeakConnection(port=server.sockets[0].getsockname()[1]),
+                diarize=True,
+                on_session_error=lambda c, m: events.put(("error", c, m)),
+            )
+            try:
+                manager.start("English", "")
+                assert await _next(events) == ("ready", True)
+                manager.start_session()
+                assert await _next(events) == ("open_mic",)
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo", "")
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo **Speaker 2:** Welt", "")
+                manager.stop_session()
+                assert await _next(events) == ("finalise", "**Speaker 1:** Hallo **Speaker 2:** Welt")
+                assert events.empty()
+            finally:
+                manager.shutdown()
+
+    asyncio.run(run())
+    assert received == ["/v1/stt/stream?language=en&diarize=true"]
+
+
+def test_stream_diarize_graceful_when_server_sends_no_speakers(monkeypatch):
+    """An old Speak server without diarization ignores the param: plain text."""
+    events = queue.Queue()
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", MagicMock())
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.load_api_key", lambda: "")
+
+    async def handler(ws):
+        await ws.send('{"type":"final","text":"Hallo Welt","language":"en"}')
+        await ws.recv()
+        await ws.send('{"type":"done"}')
+
+    async def run():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            manager = create_engine_manager(
+                "speak", lambda msg: None, lambda ok: events.put(("ready", ok)),
+                lambda committed, partial: events.put(("update", committed, partial)),
+                lambda committed: events.put(("finalise", committed)),
+                lambda: events.put(("open_mic",)),
+                speak=SpeakConnection(port=server.sockets[0].getsockname()[1]),
+                diarize=True,
+                on_session_error=lambda c, m: events.put(("error", c, m)),
+            )
+            try:
+                manager.start("English", "")
+                assert await _next(events) == ("ready", True)
+                manager.start_session()
+                assert await _next(events) == ("open_mic",)
+                assert await _next(events) == ("update", "Hallo Welt", "")
+                manager.stop_session()
+                assert await _next(events) == ("finalise", "Hallo Welt")
+            finally:
+                manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_post_stt_wav_diarize_prefers_labeled_segments_over_plain_text():
+    received = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received["path"] = self.path
+            if "diarize=true" in self.path:
+                payload = json.dumps({
+                    "text": "Hallo Welt",
+                    "language": "en",
+                    "segments": [
+                        {"start": 0.0, "end": 1.0, "text": "Hallo", "speaker": "Speaker 1"},
+                        {"start": 1.5, "end": 2.5, "text": "Welt", "speaker": "Speaker 2"},
+                    ],
+                }).encode()
+            else:
+                payload = json.dumps({"text": "Hallo Welt", "language": "en"}).encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        connection = SpeakConnection("127.0.0.1", server.server_address[1])
+        wav = wav_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+        labeled = post_stt_wav(connection, "en", "", wav, diarize=True)
+        assert labeled == "**Speaker 1:** Hallo **Speaker 2:** Welt"
+        assert received["path"] == "/v1/stt?language=en&diarize=true"
+        # Same server without the param (old server path): plain text fallback.
+        assert post_stt_wav(connection, "en", "", wav) == "Hallo Welt"
+        assert received["path"] == "/v1/stt?language=en"
+    finally:
+        server.shutdown()

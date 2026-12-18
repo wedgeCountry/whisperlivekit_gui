@@ -339,6 +339,7 @@ class SettingsDialog:
         self._speak_host = tk.StringVar(value=self._settings.speak.host)
         self._speak_port = tk.StringVar(value=str(self._settings.speak.port))
         self._speak_tls = tk.BooleanVar(value=self._settings.speak.tls)
+        self._speak_diarize = tk.BooleanVar(value=self._settings.speak_diarize)
         self._speak_key = tk.StringVar()
         self._stored_key = ""
         self._key_loaded = False
@@ -356,12 +357,15 @@ class SettingsDialog:
         self._add_row(self._speak_panel, 3, "", ttk.Checkbutton(
             self._speak_panel, text=t("dlg.speak.tls"), variable=self._speak_tls,
         ))
+        self._add_row(self._speak_panel, 4, "", ttk.Checkbutton(
+            self._speak_panel, text=t("dlg.speak.diarize"), variable=self._speak_diarize,
+        ))
         self._test_button = make_btn(self._speak_panel, t("dlg.speak.test"), self._test_speak)
-        self._test_button.grid(row=4, column=0, sticky="w")
+        self._test_button.grid(row=5, column=0, sticky="w")
         tk.Label(self._speak_panel, textvariable=self._speak_result, bg=C_SURFACE,
-                 fg=C_TEXT, wraplength=275, justify=tk.LEFT).grid(row=4, column=1, sticky="w")
+                 fg=C_TEXT, wraplength=275, justify=tk.LEFT).grid(row=5, column=1, sticky="w")
         tk.Label(self._speak_panel, text=t("dlg.speak.hint"), bg=C_SURFACE, fg=C_MUTED,
-                 wraplength=390, justify=tk.LEFT).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                 wraplength=390, justify=tk.LEFT).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     def _engine_key(self) -> str:
         return next((k for k, v in ENGINE_LABELS.items() if v == self._engine_var.get()), "whisperlive")
@@ -414,7 +418,7 @@ class SettingsDialog:
 
         def run() -> None:
             try:
-                asyncio.run(test_connection(connection, language, key))
+                asyncio.run(test_connection(connection, language, key, self._speak_diarize.get()))
             except Exception as exc:
                 result.put(error_message(exc))
             else:
@@ -489,6 +493,7 @@ class SettingsDialog:
             cleanup_recordings=self._cleanup_var.get(),
             engine_type=engine_type,
             speak=speak,
+            speak_diarize=self._speak_diarize.get(),
             vad_silence_gap=silence_gap,
         ))
         self._win.destroy()

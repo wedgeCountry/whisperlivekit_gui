@@ -104,6 +104,7 @@ class TranscriptionApp:
         """Create the engine manager for the current settings.engine_type."""
         self._active_engine_type = self._settings.engine_type
         self._active_speak = self._settings.speak
+        self._active_diarize = self._settings.speak_diarize
         if self._using_speak:
             on_open_mic = lambda: self._ui_queue.put(("open_mic",))
         else:
@@ -116,6 +117,7 @@ class TranscriptionApp:
             on_finalise=lambda c: self._ui_queue.put(("finalise", c)),
             on_open_mic=on_open_mic,
             speak=self._active_speak,
+            diarize=self._active_diarize,
             on_session_error=lambda c, msg: self._ui_queue.put(("session_error", c, msg)),
         )
 
@@ -928,7 +930,7 @@ class TranscriptionApp:
                 self._apply_ui_lang()
 
             # Determine which engine action is needed (if any).
-            if new.engine_type != self._active_engine_type or (self._using_speak and new.speak != self._active_speak):
+            if new.engine_type != self._active_engine_type or (self._using_speak and (new.speak != self._active_speak or new.speak_diarize != self._active_diarize)):
                 action = self._recreate_manager
             elif new.language != old_lang or (
                 not self._using_speak and (
