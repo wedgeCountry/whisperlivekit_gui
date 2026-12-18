@@ -205,6 +205,14 @@ class SettingsDialog:
         )
         self._add_row(form, 7, t("dlg.settings.vad_silence"), self._silence_spin)
 
+        self._log_level_var = tk.StringVar(value=self._settings.log_level)
+        self._add_row(
+            form,
+            8,
+            t("dlg.settings.log_level"),
+            self._make_combo(form, self._log_level_var, ["debug", "info", "warning", "error"], width=10),
+        )
+
         prompt_wrap = tk.Frame(form, bg=C_SURFACE)
         prompt_wrap.columnconfigure(0, weight=1)
         border = tk.Frame(
@@ -230,7 +238,7 @@ class SettingsDialog:
         )
         self._prompt_text.pack(padx=1, pady=1)
         self._prompt_text.insert(tk.END, self._settings.prompts[self._settings.language])
-        self._add_row(form, 8, t("dlg.settings.prompt"), prompt_wrap, sticky="ew")
+        self._add_row(form, 9, t("dlg.settings.prompt"), prompt_wrap, sticky="ew")
 
         self._lang_var.trace_add("write", self._on_lang_change)
 
@@ -495,5 +503,6 @@ class SettingsDialog:
             speak=speak,
             speak_diarize=self._speak_diarize.get(),
             vad_silence_gap=silence_gap,
+            log_level=self._log_level_var.get(),
         ))
         self._win.destroy()

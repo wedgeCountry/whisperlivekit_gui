@@ -199,13 +199,16 @@ class EngineManager(EngineManagerProtocol):
 
     def start_session(self) -> None:
         """Begin a transcription session. Call from the UI thread."""
+        _log.debug("start_session: recording=True, scheduling on asyncio loop")
         self._recording = True
         self._loop.call_soon_threadsafe(self._async_engine.schedule_session)  # type: ignore[union-attr]
 
     def stop_session(self) -> None:
         """Stop recording and flush the processor. Call from the UI thread."""
+        _log.debug("stop_session: recording=False, stream=%s", self._stream is not None)
         self._recording = False
         if self._stream is not None:
+            _log.debug("stop_session: stopping and closing audio stream")
             self._stream.stop()   # type: ignore[union-attr]
             self._stream.close()  # type: ignore[union-attr]
             self._stream = None
@@ -233,21 +236,31 @@ class EngineManager(EngineManagerProtocol):
         """Send one audio chunk to the engine, coalescing while one is in flight."""
         with self._audio_lock:
             if self._audio_in_flight:
+                _log.debug("_queue_audio: in-flight, coalescing %d bytes (pending=%d)", len(data), len(self._pending_audio) + 1)
                 self._pending_audio.append(data)
                 return
             self._audio_in_flight = True
+        _log.debug("_queue_audio: scheduling %d bytes directly", len(data))
         self._schedule_audio(processor, loop, data)
 
     def _schedule_audio(self, processor: object, loop: asyncio.AbstractEventLoop, data: bytes) -> None:
         future = asyncio.run_coroutine_threadsafe(processor.process_audio(data), loop)  # type: ignore[union-attr]
 
-        def _done(_fut: object) -> None:
+        def _done(fut: object) -> None:
+            try:
+                fut.result()  # type: ignore[union-attr]
+            except Exception:
+                _log.error("process_audio failed", exc_info=True)
             with self._audio_lock:
                 self._audio_in_flight = False
                 batch = b"".join(self._pending_audio) if self._pending_audio else None
+                pending_count = len(self._pending_audio)
                 del self._pending_audio[:]
             if batch is not None:
+                _log.debug("_schedule_audio done: flushing coalesced batch of %d chunks (%d bytes)", pending_count, len(batch))
                 self._queue_audio(processor, loop, batch)
+            else:
+                _log.debug("_schedule_audio done: no pending audio")
 
         future.add_done_callback(_done)
 
@@ -262,13 +275,17 @@ class EngineManager(EngineManagerProtocol):
         audio_sink so that re-transcription sees identical input to the live session.
         """
         def _callback(indata: np.ndarray, frames: int, time_info, status) -> None:
+            if status:
+                _log.warning("sounddevice stream status: %s", status)
             if not self._recording:
+                _log.debug("audio callback fired but _recording=False — dropping %d frames", frames)
                 return
             samples = indata.astype(np.float32) / 32768.0
             gain = self.mic_gain  # float; atomic read under CPython GIL
             if gain != 1.0:
                 samples = (samples * gain).clip(-1.0, 1.0)
             audio = (samples * 32767).astype("int16")
+            _log.debug("audio callback: %d frames, %d bytes -> queue", frames, audio.nbytes)
             self._queue_audio(processor, loop, audio.tobytes())
             if self.audio_sink is not None:
                 self.audio_sink(audio)
@@ -309,8 +326,10 @@ class EngineManager(EngineManagerProtocol):
         """
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("open_mic_stream must be called from the UI (main) thread")
+        _log.debug("open_mic_stream: device=%s", device)
         callback = self._make_audio_callback(self._async_engine.processor, self._loop)  # type: ignore[arg-type]
         self._stream = self.open_input_stream(callback, device, self._on_status, stream_factory)
+        _log.debug("open_mic_stream: stream opened successfully: %s", self._stream)
 
     @classmethod
     def open_input_stream(cls, callback, device, on_status, stream_factory=None):

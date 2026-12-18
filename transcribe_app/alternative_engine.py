@@ -167,7 +167,7 @@ class SpeechToTextEngine:
     # -------------------------
     def audio_callback(self, indata, frames, time_info, status):
         if status:
-            log.warning(status)
+            log.warning("sounddevice stream status: %s", status)
 
         samples = indata[:, 0].astype(np.float32, copy=False)
         gain = float(self.cfg.mic_gain)
@@ -182,7 +182,7 @@ class SpeechToTextEngine:
         try:
             self.audio_q.put_nowait(frame)
         except Full:
-            pass  # drop frame under backpressure
+            log.warning("audio_q full (%d) — dropping frame under backpressure", self.audio_q.maxsize)
 
     # -------------------------
     # VAD
@@ -195,6 +195,8 @@ class SpeechToTextEngine:
     # -------------------------
     def worker(self):
         log.info("worker started")
+        _frame_count = 0
+        _speech_count = 0
 
         while not self.stop_event.is_set():
             try:
@@ -202,25 +204,35 @@ class SpeechToTextEngine:
             except Empty:
                 continue
 
+            _frame_count += 1
             now = time.time()
             speech = self.is_speech(frame)
 
             if speech:
+                _speech_count += 1
                 self.buffer.append(frame)
                 self.last_voice = now
+                if _frame_count % 100 == 0:
+                    log.debug("worker: %d frames processed, %d speech, buffer=%d chunks",
+                              _frame_count, _speech_count, len(self.buffer))
                 # Live preview: periodically transcribe the in-progress buffer.
                 if (
                     len(self.buffer) >= self.cfg.min_buffer_chunks
                     and now - self.last_partial >= self.cfg.partial_every
                 ):
                     self.last_partial = now
+                    log.debug("worker: dispatching partial (buffer=%d chunks)", len(self.buffer))
                     self._dispatch_partial()
                 continue
 
             # silence detection
             if self.buffer and (now - self.last_voice > self.cfg.silence_limit):
+                log.debug("worker: silence limit reached (%.1fs), flushing buffer of %d chunks",
+                          now - self.last_voice, len(self.buffer))
                 self.flush()
 
+        log.info("worker: stop_event set after %d frames (%d speech), buffer=%d chunks — final flush",
+                 _frame_count, _speech_count, len(self.buffer))
         # Final flush: transcribe any buffered speech at stop time.
         # Run synchronously — the asyncio event loop may be shutting down
         # simultaneously, so we cannot use run_coroutine_threadsafe here.
@@ -229,6 +241,7 @@ class SpeechToTextEngine:
             self.buffer.clear()
             max_samples = int(self.cfg.max_buffer_seconds * self.cfg.sample_rate)
             if len(audio) > max_samples:
+                log.warning("worker: final flush buffer exceeds max_buffer_seconds=%.0f, truncating", self.cfg.max_buffer_seconds)
                 audio = audio[-max_samples:]
             sid = self.session_id
             self.session_id += 1
@@ -240,6 +253,7 @@ class SpeechToTextEngine:
             except Exception:
                 log.warning("Final flush transcription failed", exc_info=True)
         self.flush_done.set()
+        log.info("worker: flush_done set, exiting")
 
     # -------------------------
     # WAV SNIPPET SAVE
@@ -266,19 +280,24 @@ class SpeechToTextEngine:
     # -------------------------
     def flush(self):
         if len(self.buffer) < self.cfg.min_buffer_chunks:
+            log.debug("flush: buffer too small (%d < %d) — clearing", len(self.buffer), self.cfg.min_buffer_chunks)
             self.buffer.clear()
             return
 
         audio = np.concatenate(self.buffer)
+        buf_chunks = len(self.buffer)
         self.buffer.clear()
 
         # cap size
         max_samples = int(self.cfg.max_buffer_seconds * self.cfg.sample_rate)
         if len(audio) > max_samples:
+            log.warning("flush: buffer exceeds max_buffer_seconds=%.0f, truncating from %d to %d samples",
+                        self.cfg.max_buffer_seconds, len(audio), max_samples)
             audio = audio[-max_samples:]
 
         sid = self.session_id
         self.session_id += 1
+        log.debug("flush: sid=%d, %d chunks, %d samples (%.1fs)", sid, buf_chunks, len(audio), len(audio) / self.cfg.sample_rate)
 
         self._save_wav(audio, sid)
 
@@ -290,6 +309,7 @@ class SpeechToTextEngine:
         except RuntimeError:
             # Loop was stopped between the VAD decision and here — skip async
             # dispatch and run synchronously so the segment is not lost.
+            log.warning("flush: event loop stopped, running synchronously for sid=%d", sid)
             try:
                 text = self.transcribe_internal(audio.astype(np.float32) / 32768.0)
                 if text.strip():

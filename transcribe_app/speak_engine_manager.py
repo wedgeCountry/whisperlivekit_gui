@@ -8,6 +8,7 @@ non-streaming POST /v1/stt (WAV upload fallback).
 """
 
 import asyncio
+import logging
 import queue
 import threading
 import time
@@ -16,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
+
+_log = logging.getLogger(__name__)
 
 from transcribe_app.config import LANGUAGE_OPTS
 from transcribe_app.engine_manager import EngineManager
@@ -108,20 +111,30 @@ class SpeakEngineManager(EngineManagerProtocol):
 
     def start_session(self) -> None:
         if self._closed or (self._session is not None and not self._session.finished.is_set()):
+            _log.debug("start_session: skipped (closed=%s, session_active=%s)",
+                       self._closed, self._session is not None and not self._session.finished.is_set())
             return
         session = self._session = _Session()
+        _log.debug("start_session: new session created, language=%s", self._language)
         self._on_status(t("speak.status.connecting"))
         # Open the mic now; audio buffers in the session queue until the
         # WebSocket is up, so no speech is lost while connecting.
         self._on_open_mic()
-        threading.Thread(target=self._run, args=(session, self._language), daemon=True).start()
+        threading.Thread(target=self._run, args=(session, self._language), daemon=True, name="speak_session").start()
 
     def open_mic_stream(self, device: int | None = None) -> None:
         session = self._session
         if session is None or session.deadline is not None or session.finished.is_set() or self._closed:
+            _log.debug("open_mic_stream: skipped (session=%s, deadline=%s, finished=%s, closed=%s)",
+                       session is not None, session.deadline if session else None,
+                       session.finished.is_set() if session else None, self._closed)
             return
 
+        _chunk_count = [0]
+
         def callback(indata: np.ndarray, frames: int, time_info, status) -> None:
+            if status:
+                _log.warning("sounddevice stream status: %s", status)
             if self._closed or session.deadline is not None:
                 return
             if self.mic_gain == 1.0:
@@ -129,6 +142,10 @@ class SpeakEngineManager(EngineManagerProtocol):
             else:
                 audio = (indata.astype(np.float32) * self.mic_gain).clip(-32768, 32767).astype("<i2")
             pcm = audio.tobytes()
+            _chunk_count[0] += 1
+            if _chunk_count[0] % 50 == 0:
+                _log.debug("mic callback: %d chunks captured, queue_size=%d, dropped=%d",
+                           _chunk_count[0], session.audio.qsize(), session.dropped)
             session.chunks.append(pcm)  # full recording, for the WAV fallback
             if session.finished.is_set() or session.fault is not None:
                 return
@@ -137,6 +154,8 @@ class SpeakEngineManager(EngineManagerProtocol):
             except queue.Full:
                 # A stalled connection must not kill the session: drop the
                 # oldest queued chunk and keep going.
+                _log.warning("mic callback: audio queue full (max=%d), dropping oldest chunk (total dropped=%d)",
+                             AUDIO_QUEUE_MAX, session.dropped + 1)
                 with suppress(queue.Empty):
                     session.audio.get_nowait()
                 with suppress(queue.Full):
@@ -147,19 +166,24 @@ class SpeakEngineManager(EngineManagerProtocol):
                 self.audio_sink(audio)
 
         try:
+            _log.debug("open_mic_stream: opening stream, device=%s", device)
             self._on_status(t("status.recording"))
             self._stream = EngineManager.open_input_stream(callback, device, self._on_status)
+            _log.debug("open_mic_stream: stream opened: %s", self._stream)
         except Exception:
+            _log.error("open_mic_stream: failed to open stream", exc_info=True)
             session.fault = "speak.error.mic"
             session.wake_sender()
 
     def stop_session(self) -> None:
         session = self._session
         stream, self._stream = self._stream, None
+        _log.debug("stop_session: stream=%s, session=%s", stream is not None, session is not None)
         if stream is not None:
             try:
                 stream.stop()
             except Exception:
+                _log.warning("stop_session: stream.stop() failed", exc_info=True)
                 if session is not None:
                     session.fault = "speak.error.mic"
             finally:
@@ -167,6 +191,7 @@ class SpeakEngineManager(EngineManagerProtocol):
                     stream.close()
         if session is not None and session.deadline is None:
             session.deadline = time.monotonic() + FINAL_TIMEOUT
+            _log.debug("stop_session: deadline set to %.1fs from now (FINAL_TIMEOUT=%d)", FINAL_TIMEOUT, FINAL_TIMEOUT)
             session.wake_sender()
 
     def shutdown(self) -> None:
@@ -186,44 +211,59 @@ class SpeakEngineManager(EngineManagerProtocol):
         return None
 
     def _run(self, session: _Session, language: str) -> None:
+        _log.debug("_run: starting session thread for language=%s", language)
         error = None
         key = ""
         try:
             key = load_api_key() if self._connection.has_key and not self._closed else ""
+            _log.debug("_run: connecting to %s:%d (tls=%s, has_key=%s)",
+                       self._connection.host, self._connection.port, self._connection.tls, self._connection.has_key)
             asyncio.run(self._stream_session(session, language, key))
         except asyncio.CancelledError:
+            _log.debug("_run: cancelled")
             return  # app closed or manager replaced
         except _StreamBroken:
-            pass  # stalled send — recovered via the WAV fallback below
+            _log.warning("_run: stream broken — will attempt WAV fallback (%d chunks captured)", len(session.chunks))
         except Exception as exc:
+            _log.error("_run: session failed", exc_info=True)
             error = error_message(exc)
         finally:
             session.finished.set()
+            _log.debug("_run: session finished (error=%s, stream_broken=%s, fault=%s, chunks=%d, dropped=%d)",
+                       error, session.stream_broken, session.fault, len(session.chunks), session.dropped)
         if self._closed:
             return
         committed = " ".join(session.segments).replace(" \n", "\n")
         if session.chunks and session.fault is None and (error is not None or session.stream_broken):
             # The stream failed mid-recording: recover the whole recording via
             # the non-streaming endpoint (same fallback as the speak web example).
+            _log.info("_run: attempting WAV fallback recovery (%d chunks)", len(session.chunks))
             try:
                 text = post_stt_wav(self._connection, language, key, wav_bytes(b"".join(list(session.chunks))), diarize=self._diarize)
             except Exception as exc:
+                _log.error("_run: WAV fallback failed", exc_info=True)
                 error = error or error_message(exc)
             else:
                 if text:
+                    _log.info("_run: WAV fallback succeeded (%d chars)", len(text))
                     committed = text  # full re-transcription supersedes partial finals
                     error = None
         if error is None:
+            _log.debug("_run: finalising with %d chars", len(committed))
             self._on_finalise(committed)
         else:
+            _log.warning("_run: session error: %s", error)
             self._on_session_error(committed, error)
 
     async def _stream_session(self, session: _Session, language: str, key: str) -> None:
         wake = asyncio.Event()
         session.worker = (asyncio.get_running_loop(), asyncio.current_task(), wake)
         if self._closed or session.deadline is not None:
+            _log.debug("_stream_session: early return (closed=%s, deadline=%s)", self._closed, session.deadline)
             return
+        _log.debug("_stream_session: connecting WebSocket")
         async with connect_speak(self._connection, language, key, self._diarize) as websocket:
+            _log.debug("_stream_session: WebSocket connected, starting send/recv tasks")
             tasks = [asyncio.create_task(self._send(websocket, session, wake)),
                      asyncio.create_task(self._receive(websocket, session))]
             try:
@@ -231,6 +271,7 @@ class SpeakEngineManager(EngineManagerProtocol):
                 for task in done:
                     task.result()
             finally:
+                _log.debug("_stream_session: cleaning up tasks")
                 # Tell the audio callback to stop enqueueing immediately, even while closing.
                 session.finished.set()
                 for task in tasks:
@@ -238,13 +279,16 @@ class SpeakEngineManager(EngineManagerProtocol):
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _send(self, websocket, session: _Session, wake: asyncio.Event) -> None:
+        _sent = 0
         while True:
             wake.clear()
             if session.fault is not None:
+                _log.warning("_send: session fault: %s", session.fault)
                 raise SpeakError(session.fault)
             deadline = session.deadline
             timeout = OPEN_TIMEOUT if deadline is None else min(OPEN_TIMEOUT, deadline - time.monotonic())
             if timeout <= 0:
+                _log.warning("_send: deadline exceeded, marking stream broken")
                 session.stream_broken = True
                 raise _StreamBroken
             try:
@@ -253,35 +297,49 @@ class SpeakEngineManager(EngineManagerProtocol):
                 if deadline is None:
                     await wake.wait()
                     continue
+                _log.debug("_send: queue empty and deadline set — sending END_MESSAGE")
                 session.end_sent = True
                 audio = END_MESSAGE
             try:
                 async with asyncio.timeout(timeout):
                     await websocket.send(audio)
+                _sent += 1
+                if _sent % 100 == 0:
+                    _log.debug("_send: %d chunks sent", _sent)
             except TimeoutError:
                 # A stalled send must not kill the session — the recording is
                 # recovered via the WAV fallback once this task group ends.
+                _log.warning("_send: send timed out after %.1fs — marking stream broken", timeout)
                 session.stream_broken = True
                 raise _StreamBroken from None
             if session.end_sent:
                 # The receiver finishes this task group when it sees `done`.
+                _log.debug("_send: END sent, waiting for receiver")
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
+                _log.warning("_send: final timeout reached")
                 session.stream_broken = True
                 raise SpeakError("speak.error.final_timeout")
 
     async def _receive(self, websocket, session: _Session) -> None:
+        _recv_count = 0
         while True:
-            event = parse_event(await websocket.recv())
+            raw = await websocket.recv()
+            _recv_count += 1
+            event = parse_event(raw)
             kind = event["type"]
+            _log.debug("_receive: event #%d type=%s", _recv_count, kind)
             if kind == "done":
                 if not session.end_sent:
+                    _log.warning("_receive: got 'done' but end was not sent — unexpected disconnect")
                     raise SpeakError("speak.error.disconnected")
+                _log.debug("_receive: got 'done', returning")
                 return
             if kind == "speakers":
                 continue  # session summary; labels are already on the final events
             text = event["text"].strip()
             speaker = event.get("speaker")
             if kind == "final":
+                _log.debug("_receive: final segment: %r (speaker=%s)", text[:80], speaker)
                 if text:
                     _append_labeled(session.segments, text, speaker)
                 text = ""

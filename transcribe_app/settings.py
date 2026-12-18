@@ -36,6 +36,7 @@ class Settings:
     speak_diarize:      bool           = False  # conference mode: label speakers (Speak server, opt-in)
     vad_silence_gap:    float          = 0.8    # seconds of silence before a new VAD segment is flushed (faster_whisper only)
     vad_aggressiveness: int            = 2      # webrtcvad aggressiveness 0–3 (faster_whisper only)
+    log_level:          str            = "debug"  # "debug", "info", "warning", "error"
 
 
 def _fill_prompts(raw: object) -> dict[str, str]:
@@ -87,6 +88,9 @@ def load(path: Path = _SETTINGS_FILE) -> Settings:
     raw_vad_agg = data.get("vad_aggressiveness", 2)
     vad_aggressiveness = int(raw_vad_agg) if isinstance(raw_vad_agg, int) and 0 <= raw_vad_agg <= 3 else 2
 
+    raw_log_level = data.get("log_level", "debug")
+    log_level = raw_log_level if raw_log_level in ("debug", "info", "warning", "error") else "debug"
+
     raw_speak = data.get("speak")
     speak = raw_speak if isinstance(raw_speak, dict) else {}
     defaults = SpeakConnection()
@@ -114,6 +118,7 @@ def load(path: Path = _SETTINGS_FILE) -> Settings:
         speak_diarize=bool(data.get("speak_diarize", False)),
         vad_silence_gap=vad_silence_gap,
         vad_aggressiveness=vad_aggressiveness,
+        log_level=log_level,
     )
 
 
@@ -142,6 +147,7 @@ def save(s: Settings, path: Path = _SETTINGS_FILE) -> None:
                     "speak_diarize":      s.speak_diarize,
                     "vad_silence_gap":    s.vad_silence_gap,
                     "vad_aggressiveness": s.vad_aggressiveness,
+                    "log_level":          s.log_level,
                 },
                 indent=2,
             ),

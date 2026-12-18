@@ -140,7 +140,10 @@ class AlternativeEngineManager(EngineManagerProtocol):
     def start_session(self) -> None:
         """Start the engine's own sounddevice stream and begin polling results."""
         if self._engine is None:
+            _log.warning("start_session: engine is None — cannot start")
             return
+
+        _log.debug("start_session: input_device=%s mic_gain=%.2f", self.input_device, self.mic_gain)
 
         # The VAD backend keeps its own frozen Config instance, so sync the
         # latest UI-selected input device and gain into the already-loaded
@@ -158,16 +161,18 @@ class AlternativeEngineManager(EngineManagerProtocol):
         self._poll_stop.clear()
         self._engine.reset()
 
-        self._session_thread = threading.Thread(target=self._run_session, daemon=True)
-        self._poll_thread    = threading.Thread(target=self._poll_results, daemon=True)
+        self._session_thread = threading.Thread(target=self._run_session, daemon=True, name="alt_engine_session")
+        self._poll_thread    = threading.Thread(target=self._poll_results, daemon=True, name="alt_engine_poll")
         self._session_thread.start()
         self._poll_thread.start()
+        _log.debug("start_session: session and poll threads started")
 
         # Signal the UI to transition to "recording" state.  open_mic_stream()
         # is a no-op for this backend — the engine opens its own stream in run().
         self._on_open_mic()
 
     def _run_session(self) -> None:
+        _log.debug("_run_session: starting engine.run()")
         self._engine.audio_sink = self.audio_sink
         try:
             self._engine.run()
@@ -175,12 +180,17 @@ class AlternativeEngineManager(EngineManagerProtocol):
             _log.error("SpeechToTextEngine.run() raised", exc_info=True)
         finally:
             self._engine.audio_sink = None
+            _log.debug("_run_session: engine.run() returned")
 
     def _poll_results(self) -> None:
         """Forward completed segments and live partials to on_update; call on_finalise on exit."""
+        _log.debug("_poll_results: starting poll loop")
+        _poll_count = 0
         while not self._poll_stop.is_set():
             try:
                 text = self._engine.result_queue.get(timeout=0.2)
+                _poll_count += 1
+                _log.debug("_poll_results: got result #%d: %r", _poll_count, text[:80])
                 self._accumulated = f"{self._accumulated} {text}".strip()
                 self._on_update(self._accumulated, "")
                 continue
@@ -192,27 +202,35 @@ class AlternativeEngineManager(EngineManagerProtocol):
             if partial_q is not None:
                 try:
                     partial = partial_q.get_nowait()
+                    _log.debug("_poll_results: got partial: %r", partial[:80])
                     self._on_update(self._accumulated, partial)
                 except Empty:
                     pass
 
+        _log.debug("_poll_results: poll_stop set after %d results, waiting for flush_done", _poll_count)
         # Wait for the worker to finish its final synchronous flush so that the
         # last spoken segment (still in the buffer when Stop was pressed) is
         # in result_queue before we drain it below.
         if self._engine is not None:
             self._engine.flush_done.wait(timeout=60)
+            _log.debug("_poll_results: flush_done received")
 
         # Drain all segments produced by the final flush (and any in-flight ones).
+        _drained = 0
         while True:
             try:
                 text = self._engine.result_queue.get_nowait()
+                _drained += 1
+                _log.debug("_poll_results: drained result: %r", text[:80])
                 self._accumulated = f"{self._accumulated} {text}".strip()
             except Empty:
                 break
 
+        _log.debug("_poll_results: finalising with %d drained, total %d chars", _drained, len(self._accumulated))
         self._on_finalise(self._accumulated)
 
     def stop_session(self) -> None:
+        _log.debug("stop_session: setting stop_event and poll_stop")
         if self._engine is not None:
             self._engine.stop_event.set()
         self._poll_stop.set()
