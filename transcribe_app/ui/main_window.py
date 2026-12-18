@@ -17,6 +17,7 @@ import contextlib
 import difflib
 import logging
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -309,6 +310,8 @@ class TranscriptionApp:
         self._text.tag_configure("h3",        font=("TkDefaultFont", 11, "bold"),
                                               foreground=C_MUTED,  spacing1=4)
         self._text.tag_configure("para_space", spacing1=10)
+        self._text.tag_configure("bold",        font=("TkDefaultFont", 11, "bold"),
+                                              foreground=C_ACCENT)
 
         # Row 2 — button bar
         btn_bar = tk.Frame(self.root, bg=C_BG, pady=10)
@@ -809,7 +812,7 @@ class TranscriptionApp:
             start_async_recordings_cleanup(self._RECORDING_CLEANUP_MAX_AGE_S)
 
     def _render_markdown(self) -> None:
-        for tag in ("h1", "h2", "h3", "para_space"):
+        for tag in ("h1", "h2", "h3", "para_space", "bold"):
             self._text.tag_remove(tag, "1.0", tk.END)
         for i, line in enumerate(self._text.get("1.0", tk.END).split("\n"), start=1):
             if line.startswith("### "):
@@ -820,6 +823,8 @@ class TranscriptionApp:
                 self._text.tag_add("h1", f"{i}.0", f"{i}.end")
             elif line.strip() == "":
                 self._text.tag_add("para_space", f"{i}.0", f"{i}.end")
+            for m in re.finditer(r"\*\*(.+?)\*\*", line):
+                self._text.tag_add("bold", f"{i}.{m.start()}", f"{i}.{m.end()}")
 
     # ── Text area actions ──────────────────────────────────────────────────────
 
