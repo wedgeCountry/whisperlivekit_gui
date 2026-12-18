@@ -36,6 +36,24 @@ class _StreamBroken(Exception):
     """Internal: a send stalled; the session is recovered via the WAV fallback."""
 
 
+def _append_labeled(segments: list[str], text: str, speaker: str | None) -> None:
+    """Append a final segment to the transcript.
+
+    Same speaker as the previous segment -> append to the existing labeled
+    block (no repeated label).  Speaker change -> start a new line with a
+    fresh label.  Unlabeled segments are appended as plain text.
+    """
+    if not speaker:
+        segments.append(text)
+        return
+    prefix = f"**{speaker}:**"
+    if segments and segments[-1].startswith(prefix):
+        segments[-1] = f"{segments[-1]} {text}"
+    else:
+        entry = f"{prefix} {text}"
+        segments.append(f"\n{entry}" if segments else entry)
+
+
 @dataclass
 class _Session:
     audio: queue.Queue[bytes] = field(default_factory=lambda: queue.Queue(maxsize=AUDIO_QUEUE_MAX))
@@ -183,7 +201,7 @@ class SpeakEngineManager(EngineManagerProtocol):
             session.finished.set()
         if self._closed:
             return
-        committed = " ".join(session.segments)
+        committed = " ".join(session.segments).replace(" \n", "\n")
         if session.chunks and session.fault is None and (error is not None or session.stream_broken):
             # The stream failed mid-recording: recover the whole recording via
             # the non-streaming endpoint (same fallback as the speak web example).
@@ -262,9 +280,14 @@ class SpeakEngineManager(EngineManagerProtocol):
             if kind == "speakers":
                 continue  # session summary; labels are already on the final events
             text = event["text"].strip()
+            speaker = event.get("speaker")
             if kind == "final":
                 if text:
-                    speaker = event.get("speaker")
-                    session.segments.append(f"**{speaker}:** {text}" if speaker else text)
+                    _append_labeled(session.segments, text, speaker)
                 text = ""
-            self._on_update(" ".join(session.segments), text)
+            elif speaker and text:
+                # live preview of the in-progress segment, incl. the first
+                # speaker who is labeled from the first partial on
+                text = f"**{speaker}:** {text}"
+            committed = " ".join(session.segments).replace(" \n", "\n")
+            self._on_update(committed, text)

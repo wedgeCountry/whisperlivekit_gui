@@ -388,7 +388,7 @@ def test_format_labeled_segments():
         {"text": "   "},
         {"text": "unlabeled"},
     ]
-    assert format_labeled_segments(segs) == "**Speaker 1:** Hallo **Speaker 2:** Welt unlabeled"
+    assert format_labeled_segments(segs) == "**Speaker 1:** Hallo\n**Speaker 2:** Welt unlabeled"
     assert format_labeled_segments([]) == ""
 
 
@@ -431,9 +431,9 @@ def test_stream_diarize_labels_finals_and_passes_param(monkeypatch):
                 manager.start_session()
                 assert await _next(events) == ("open_mic",)
                 assert await _next(events) == ("update", "**Speaker 1:** Hallo", "")
-                assert await _next(events) == ("update", "**Speaker 1:** Hallo **Speaker 2:** Welt", "")
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo\n**Speaker 2:** Welt", "")
                 manager.stop_session()
-                assert await _next(events) == ("finalise", "**Speaker 1:** Hallo **Speaker 2:** Welt")
+                assert await _next(events) == ("finalise", "**Speaker 1:** Hallo\n**Speaker 2:** Welt")
                 assert events.empty()
             finally:
                 manager.shutdown()
@@ -510,7 +510,7 @@ def test_post_stt_wav_diarize_prefers_labeled_segments_over_plain_text():
         connection = SpeakConnection("127.0.0.1", server.server_address[1])
         wav = wav_bytes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
         labeled = post_stt_wav(connection, "en", "", wav, diarize=True)
-        assert labeled == "**Speaker 1:** Hallo **Speaker 2:** Welt"
+        assert labeled == "**Speaker 1:** Hallo\n**Speaker 2:** Welt"
         assert received["path"] == "/v1/stt?language=en&diarize=true"
         # Same server without the param (old server path): plain text fallback.
         assert post_stt_wav(connection, "en", "", wav) == "Hallo Welt"
@@ -527,3 +527,52 @@ def test_render_markdown_bolds_speaker_labels():
     bold = [c.args for c in app._text.tag_add.call_args_list if c.args[0] == "bold"]
     assert ("bold", "1.0", "1.14") in bold   # **Speaker 1:** on line 1
     assert ("bold", "2.6", "2.20") in bold   # **Speaker 2:** on line 2
+
+
+def test_format_labeled_segments_merges_same_speaker_and_newlines_on_change():
+    segs = [
+        {"text": "Hallo", "speaker": "Speaker 1"},
+        {"text": "wie gehts", "speaker": "Speaker 1"},   # same speaker -> merged
+        {"text": "Gut", "speaker": "Speaker 2"},        # change -> new line
+        {"text": "und dir", "speaker": "Speaker 2"},
+    ]
+    assert format_labeled_segments(segs) == "**Speaker 1:** Hallo wie gehts\n**Speaker 2:** Gut und dir"
+
+
+def test_stream_merges_consecutive_same_speaker_finals(monkeypatch):
+    events = queue.Queue()
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", MagicMock())
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.load_api_key", lambda: "")
+
+    async def handler(ws):
+        await ws.send('{"type":"final","text":"Hallo","language":"en","speaker":"Speaker 1","speaker_new":true}')
+        await ws.send('{"type":"final","text":"wie gehts","language":"en","speaker":"Speaker 1"}')
+        await ws.send('{"type":"final","text":"Gut","language":"en","speaker":"Speaker 2","speaker_new":true}')
+        await ws.recv()
+        await ws.send('{"type":"done"}')
+
+    async def run():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            manager = create_engine_manager(
+                "speak", lambda msg: None, lambda ok: events.put(("ready", ok)),
+                lambda committed, partial: events.put(("update", committed, partial)),
+                lambda committed: events.put(("finalise", committed)),
+                lambda: events.put(("open_mic",)),
+                speak=SpeakConnection(port=server.sockets[0].getsockname()[1]),
+                diarize=True,
+                on_session_error=lambda c, m: events.put(("error", c, m)),
+            )
+            try:
+                manager.start("English", "")
+                assert await _next(events) == ("ready", True)
+                manager.start_session()
+                assert await _next(events) == ("open_mic",)
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo", "")
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo wie gehts", "")
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo wie gehts\n**Speaker 2:** Gut", "")
+                manager.stop_session()
+                assert await _next(events) == ("finalise", "**Speaker 1:** Hallo wie gehts\n**Speaker 2:** Gut")
+            finally:
+                manager.shutdown()
+
+    asyncio.run(run())
