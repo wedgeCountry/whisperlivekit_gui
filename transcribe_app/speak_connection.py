@@ -2,14 +2,18 @@
 
 import asyncio
 import ipaddress
+import io
 import json
 import logging
 import re
 import ssl
 import sys
+import uuid
+import wave
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
+from transcribe_app.config import SAMPLE_RATE
 from transcribe_app.i18n import t
 
 _CREDENTIAL_SERVICE = "WhisperLiveKit GUI - Speak STT"
@@ -168,3 +172,49 @@ async def test_connection(connection: SpeakConnection, language: str, api_key: s
             await websocket.send(END_MESSAGE)
             while parse_event(await websocket.recv())["type"] != "done":
                 pass
+
+
+def wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Encode raw PCM16 mono audio as an in-memory WAV file."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def post_stt_wav(connection: SpeakConnection, language: str, api_key: str, wav: bytes, timeout: float = 120.0) -> str:
+    """Non-streaming fallback: POST a WAV recording to Speak's /v1/stt, return the transcript.
+
+    Uses only the stdlib so the GUI keeps its dependency footprint; runs on the
+    caller's thread, so call it from a worker thread, never the UI thread.
+    """
+    import urllib.error
+    import urllib.request
+
+    scheme = "https" if connection.tls else "http"
+    host = f"[{connection.host}]" if ":" in connection.host else connection.host
+    url = f"{scheme}://{host}:{connection.port}/v1/stt?language={language}"
+    boundary = "Boundary" + uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="recording.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode() + wav + f"\r\n--{boundary}--\r\n".encode()
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return str(json.loads(response.read()).get("text", ""))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise SpeakError("speak.error.auth") from None
+        if exc.code == 503:
+            raise SpeakError("speak.error.loading") from None
+        raise SpeakError("speak.error.upload") from None
+    except (urllib.error.URLError, OSError, TimeoutError):
+        raise SpeakError("speak.error.connect") from None
