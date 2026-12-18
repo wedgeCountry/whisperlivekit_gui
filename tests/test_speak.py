@@ -514,3 +514,13 @@ def test_post_stt_wav_diarize_prefers_labeled_segments_over_plain_text():
         assert received["path"] == "/v1/stt?language=en"
     finally:
         server.shutdown()
+
+
+def test_render_markdown_bolds_speaker_labels():
+    app = TranscriptionApp.__new__(TranscriptionApp)
+    app._text = MagicMock()
+    app._text.get.return_value = "**Speaker 1:** Hallo\nplain **Speaker 2:** Welt\n"
+    app._render_markdown()
+    bold = [c.args for c in app._text.tag_add.call_args_list if c.args[0] == "bold"]
+    assert ("bold", "1.0", "1.14") in bold   # **Speaker 1:** on line 1
+    assert ("bold", "2.6", "2.20") in bold   # **Speaker 2:** on line 2
