@@ -527,3 +527,43 @@ def test_render_markdown_bolds_speaker_labels():
     bold = [c.args for c in app._text.tag_add.call_args_list if c.args[0] == "bold"]
     assert ("bold", "1.0", "1.14") in bold   # **Speaker 1:** on line 1
     assert ("bold", "2.6", "2.20") in bold   # **Speaker 2:** on line 2
+
+
+def test_stream_partial_with_speaker_is_labeled_in_buffer(monkeypatch):
+    """The first speaker is labeled live: partials carry the label into the buffer."""
+    events = queue.Queue()
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.EngineManager.open_input_stream", MagicMock())
+    monkeypatch.setattr("transcribe_app.speak_engine_manager.load_api_key", lambda: "")
+
+    async def handler(ws):
+        await ws.send('{"type":"partial","text":"Hal","language":"en","speaker":"Speaker 1"}')
+        await ws.send('{"type":"partial","text":"Hallo","language":"en","speaker":"Speaker 1"}')
+        await ws.send('{"type":"final","text":"Hallo","language":"en","speaker":"Speaker 1","speaker_new":true}')
+        await ws.recv()
+        await ws.send('{"type":"done"}')
+
+    async def run():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            manager = create_engine_manager(
+                "speak", lambda msg: None, lambda ok: events.put(("ready", ok)),
+                lambda committed, partial: events.put(("update", committed, partial)),
+                lambda committed: events.put(("finalise", committed)),
+                lambda: events.put(("open_mic",)),
+                speak=SpeakConnection(port=server.sockets[0].getsockname()[1]),
+                diarize=True,
+                on_session_error=lambda c, m: events.put(("error", c, m)),
+            )
+            try:
+                manager.start("English", "")
+                assert await _next(events) == ("ready", True)
+                manager.start_session()
+                assert await _next(events) == ("open_mic",)
+                assert await _next(events) == ("update", "", "**Speaker 1:** Hal")
+                assert await _next(events) == ("update", "", "**Speaker 1:** Hallo")
+                assert await _next(events) == ("update", "**Speaker 1:** Hallo", "")
+                manager.stop_session()
+                assert await _next(events) == ("finalise", "**Speaker 1:** Hallo")
+            finally:
+                manager.shutdown()
+
+    asyncio.run(run())
