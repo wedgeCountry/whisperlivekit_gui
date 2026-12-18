@@ -61,10 +61,13 @@ class SpeakConnection:
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("Invalid Speak port")
 
-    def uri(self, language: str) -> str:
+    def uri(self, language: str, diarize: bool = False) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
         scheme = "wss" if self.tls else "ws"
-        return f"{scheme}://{host}:{self.port}/v1/stt/stream?{urlencode({'language': language})}"
+        params = {"language": language}
+        if diarize:
+            params["diarize"] = "true"
+        return f"{scheme}://{host}:{self.port}/v1/stt/stream?{urlencode(params)}"
 
 
 class SpeakError(Exception):
@@ -108,7 +111,7 @@ def valid_api_key(key: str) -> bool:
     return all(33 <= ord(char) <= 126 for char in key)
 
 
-def connect_speak(connection: SpeakConnection, language: str, api_key: str):
+def connect_speak(connection: SpeakConnection, language: str, api_key: str, diarize: bool = False):
     from websockets.asyncio.client import connect
 
     if not valid_api_key(api_key):
@@ -120,7 +123,7 @@ def connect_speak(connection: SpeakConnection, language: str, api_key: str):
             return exc
 
     # A direct connection avoids unexpectedly routing microphone audio through a system proxy.
-    return DirectConnection(connection.uri(language), additional_headers=headers,
+    return DirectConnection(connection.uri(language, diarize), additional_headers=headers,
                             open_timeout=OPEN_TIMEOUT, close_timeout=1, proxy=None, logger=_ws_log)
 
 
@@ -140,9 +143,21 @@ def parse_event(message: str | bytes) -> dict:
         if event.get("message") == "session too large":
             raise SpeakError("speak.error.audio_limit")
         raise SpeakError("speak.error.server")
+    if kind == "speakers":
+        speakers = event.get("speakers")
+        if not isinstance(speakers, list) or not all(isinstance(s, str) for s in speakers):
+            raise SpeakError("speak.error.protocol")
+        return event
     if kind not in ("partial", "final", "done") or (
         kind != "done" and not isinstance(event.get("text"), str)
     ):
+        raise SpeakError("speak.error.protocol")
+    # Optional diarization fields; absent when the server runs without a model.
+    speaker = event.get("speaker")
+    if speaker is not None and not isinstance(speaker, str):
+        raise SpeakError("speak.error.protocol")
+    speaker_new = event.get("speaker_new")
+    if speaker_new is not None and not isinstance(speaker_new, bool):
         raise SpeakError("speak.error.protocol")
     return event
 
@@ -165,9 +180,9 @@ def error_message(exc: Exception) -> str:
     return t("speak.error.connect")
 
 
-async def test_connection(connection: SpeakConnection, language: str, api_key: str) -> None:
+async def test_connection(connection: SpeakConnection, language: str, api_key: str, diarize: bool = False) -> None:
     """Verify auth and the STT protocol without capturing or sending microphone audio."""
-    async with connect_speak(connection, language, api_key) as websocket:
+    async with connect_speak(connection, language, api_key, diarize) as websocket:
         async with asyncio.timeout(OPEN_TIMEOUT):
             await websocket.send(END_MESSAGE)
             while parse_event(await websocket.recv())["type"] != "done":
@@ -185,18 +200,34 @@ def wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
-def post_stt_wav(connection: SpeakConnection, language: str, api_key: str, wav: bytes, timeout: float = 120.0) -> str:
+def format_labeled_segments(segments: list) -> str:
+    """Render diarized batch segments as bold-labeled transcript text."""
+    parts = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        text = seg.get("text")
+        speaker = seg.get("speaker")
+        if isinstance(text, str) and text.strip():
+            parts.append(f"**{speaker}:** {text.strip()}" if isinstance(speaker, str) and speaker else text.strip())
+    return " ".join(parts)
+
+
+def post_stt_wav(connection: SpeakConnection, language: str, api_key: str, wav: bytes, timeout: float = 120.0, diarize: bool = False) -> str:
     """Non-streaming fallback: POST a WAV recording to Speak's /v1/stt, return the transcript.
 
     Uses only the stdlib so the GUI keeps its dependency footprint; runs on the
     caller's thread, so call it from a worker thread, never the UI thread.
+    With diarize=True the labeled segments are preferred when the server
+    provides them; older servers without diarization just return plain text.
     """
     import urllib.error
     import urllib.request
 
     scheme = "https" if connection.tls else "http"
     host = f"[{connection.host}]" if ":" in connection.host else connection.host
-    url = f"{scheme}://{host}:{connection.port}/v1/stt?language={language}"
+    query = urlencode({"language": language, **({"diarize": "true"} if diarize else {})})
+    url = f"{scheme}://{host}:{connection.port}/v1/stt?{query}"
     boundary = "Boundary" + uuid.uuid4().hex
     body = (
         f"--{boundary}\r\n"
@@ -209,7 +240,7 @@ def post_stt_wav(connection: SpeakConnection, language: str, api_key: str, wav: 
     request = urllib.request.Request(url, data=body, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return str(json.loads(response.read()).get("text", ""))
+            payload = json.loads(response.read())
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise SpeakError("speak.error.auth") from None
@@ -218,3 +249,8 @@ def post_stt_wav(connection: SpeakConnection, language: str, api_key: str, wav: 
         raise SpeakError("speak.error.upload") from None
     except (urllib.error.URLError, OSError, TimeoutError):
         raise SpeakError("speak.error.connect") from None
+    if diarize and isinstance(payload.get("segments"), list):
+        labeled = format_labeled_segments(payload["segments"])
+        if labeled:
+            return labeled
+    return str(payload.get("text", ""))

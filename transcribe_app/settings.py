@@ -33,6 +33,7 @@ class Settings:
     cleanup_recordings: bool           = False  # delete old session/VAD recordings asynchronously after each recording
     engine_type:        str            = "whisperlive"
     speak:              SpeakConnection = field(default_factory=SpeakConnection)
+    speak_diarize:      bool           = False  # conference mode: label speakers (Speak server, opt-in)
     vad_silence_gap:    float          = 0.8    # seconds of silence before a new VAD segment is flushed (faster_whisper only)
     vad_aggressiveness: int            = 2      # webrtcvad aggressiveness 0–3 (faster_whisper only)
 
@@ -110,6 +111,7 @@ def load(path: Path = _SETTINGS_FILE) -> Settings:
         cleanup_recordings=bool(data.get("cleanup_recordings", False)),
         engine_type=engine_type,
         speak=SpeakConnection(host, port, speak.get("tls") is True, speak.get("has_key") is True),
+        speak_diarize=bool(data.get("speak_diarize", False)),
         vad_silence_gap=vad_silence_gap,
         vad_aggressiveness=vad_aggressiveness,
     )
@@ -137,6 +139,7 @@ def save(s: Settings, path: Path = _SETTINGS_FILE) -> None:
                         "tls": s.speak.tls,
                         "has_key": s.speak.has_key,
                     },
+                    "speak_diarize":      s.speak_diarize,
                     "vad_silence_gap":    s.vad_silence_gap,
                     "vad_aggressiveness": s.vad_aggressiveness,
                 },

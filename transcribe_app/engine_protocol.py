@@ -85,6 +85,7 @@ def create_engine_manager(
     on_open_mic: Callable[[], None],
     *,
     speak: SpeakConnection | None = None,
+    diarize: bool = False,
     on_session_error: Callable[[str, str], None] | None = None,
 ) -> EngineManagerProtocol:
     """Return the right engine manager for *engine_type*.
@@ -107,6 +108,7 @@ def create_engine_manager(
         return SpeakEngineManager(
             on_status, on_ready, on_update, on_finalise, on_open_mic,
             connection=speak or SpeakConnection(), on_session_error=on_session_error,
+            diarize=diarize,
         )
     raise ValueError(
         f"Unknown engine_type: {engine_type!r}  (expected one of {ENGINE_TYPES})"
